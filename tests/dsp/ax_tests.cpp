@@ -159,7 +159,7 @@ void workload() {
 void wii_protocol() {
     FakeHost host;
     auto m = create_microcode(kAxWiiHash, host);
-    check(m && std::string(m->name()) == "AX (Wii), silent", "ax wii: the Wii AX hash selects the model");
+    check(m && std::string(m->name()) == "AX (Wii)", "ax wii: the Wii AX hash selects the model");
     m->start();
     check(host.take() == Mails{{0xDCD10000u, true}}, "ax wii: boots with DCD10000");
     m->mail(0xBABE0040u);
@@ -194,7 +194,7 @@ void wii_protocol() {
 // wraps, linear SRC reads ratio-many samples, ADPCM skips frame headers, and idle voices stay.
 void wii_voices() {
     FakeHost host(0x01800000, 0x04000000);
-    const std::uint32_t list = 0x1000, a = 0x2000, b = 0x2100, c = 0x2200, d = 0x2300;
+    const std::uint32_t list = 0x1000, a = 0x2000, b = 0x2200, c = 0x2400, d = 0x2600;
     const std::uint16_t words[] = {0x0, 0x8000, 0x3000, 0x4, 0x8000, 0x2000, 0xE, 0x0};
     for (std::uint32_t i = 0; i < 8; ++i) host.put16(list + i * 2, words[i]);
 
@@ -244,6 +244,122 @@ void wii_voices() {
     check(host.lines.empty(), "ax wii: voices log nothing");
 }
 
+// One PCM16 voice mixed into main left at full volume, main right at half with a ramp, and aux A
+// left; aux A goes to the CPU and comes back into main; the output frame is right then left.
+void wii_mix() {
+    FakeHost host(0x01800000, 0x04000000);
+    const std::uint32_t list = 0x1000, init = 0x1100, pb = 0x2000, send = 0x3000, receive = 0x4000;
+    const std::uint32_t surround = 0x5000, out = 0x6000, pcm = 0x8000;
+    const std::uint16_t words[] = {0x0, 0x8000, init, 0x4, 0x8000, pb, 0x5, 0x8000, 0x8000, send, 0x8000, receive,
+                                   0xB, 0x8000, 0x8000, surround, 0x8000, out, 0xE, 0x0};
+    for (std::uint32_t i = 0; i < 20; ++i) host.put16(list + i * 2, words[i]);
+    host.put32(init, 5);  // main left starts at 5, rising by 1 per sample
+    host.put16(init + 4, 1);
+    host.put16(pb + 0x08, 2);                    // nearest
+    host.put32(pb + 0x0C, 0x1 | 0x6 | 0x10000);  // main left; main right with ramp; aux A left
+    host.put16(pb + 0x10, 1);
+    host.put16(pb + 0x14, 0x8000);  // main left
+    host.put16(pb + 0x18, 0x4000);  // main right, +2 per sample
+    host.put16(pb + 0x1A, 2);
+    host.put16(pb + 0x1C, 0x8000);  // aux A left
+    host.put16(pb + 0x52, 0x1234);  // stale pop values are cleared
+    host.put16(pb + 0x64, 0x1234);
+    host.put16(pb + 0x6A, 0x8000);  // envelope
+    host.put16(pb + 0x70, 0x0A);
+    host.put16(pb + 0x9E, 0x800);
+    host.put32(pb + 0x72, pcm);
+    host.put32(pb + 0x76, pcm / 2 + 1000);
+    host.put32(pb + 0x7A, pcm / 2);
+    for (std::uint32_t i = 0; i < 96; ++i) host.put16(pcm + i * 2, static_cast<std::uint16_t>(1000 + i));
+    for (std::uint32_t i = 0; i < 3 * 96; ++i) host.put32(receive + i * 4, 100);
+
+    auto m = create_microcode(kAxWiiHash, host);
+    m->start();
+    m->mail(0xBABE0028u);
+    m->mail(0x80000000u | list);
+    bool sent = true, left = true, right = true;
+    for (std::uint32_t i = 0; i < 96; ++i) {
+        const std::int32_t sample = 1000 + static_cast<std::int32_t>(i);
+        sent &= host.get32(send + i * 4) == static_cast<std::uint32_t>(sample);
+        left &= static_cast<std::int16_t>(host.get16(out + i * 4 + 2)) == 5 + static_cast<std::int32_t>(i) + sample + 100;
+        right &= static_cast<std::int16_t>(host.get16(out + i * 4)) == ((sample * (0x4000 + 2 * static_cast<std::int32_t>(i))) >> 15) + 100;
+    }
+    check(sent, "ax wii mix: aux A goes to the CPU");
+    check(left, "ax wii mix: main left holds its start values, the voice and aux A's return");
+    check(right, "ax wii mix: main right ramps its volume");
+    check(host.get32(surround) == 100 && host.get32(surround + 95 * 4) == 100, "ax wii mix: surround goes out as 32-bit values");
+    check(host.get16(pb + 0x18) == 0x4000 + 2 * 96 && host.get16(pb + 0x14) == 0x8000, "ax wii mix: ramped volumes are written back");
+    check(host.get16(pb + 0x52) == 1095 && host.get16(pb + 0x5A) == ((1095 * (0x4000 + 2 * 95)) >> 15) &&
+              host.get16(pb + 0x54) == 1095 && host.get16(pb + 0x64) == 0,
+          "ax wii mix: pop values hold each bus's last sample");
+    check(host.lines.empty(), "ax wii mix: logs nothing");
+}
+
+// One PCM16 voice of constant samples into main left, through a list of PROCESS, `extra` and
+// OUTPUT; returns the host with the output frame at 0x6000.
+template <typename Prepare>
+void one_voice(FakeHost& host, std::int16_t sample, const std::vector<std::uint16_t>& extra, Prepare prepare) {
+    const std::uint32_t list = 0x1000, pb = 0x2000, pcm = 0x8000;
+    std::vector<std::uint16_t> words = {0x4, 0x8000, pb};
+    words.insert(words.end(), extra.begin(), extra.end());
+    for (std::uint16_t w : {0xB, 0x8000, 0x8000, 0x5000, 0x8000, 0x6000, 0xE}) words.push_back(w);
+    for (std::uint32_t i = 0; i < words.size(); ++i) host.put16(list + i * 2, words[i]);
+    host.put16(pb + 0x08, 2);
+    host.put32(pb + 0x0C, 0x1);
+    host.put16(pb + 0x10, 1);
+    host.put16(pb + 0x14, 0x8000);
+    host.put16(pb + 0x6A, 0x8000);
+    host.put16(pb + 0x70, 0x0A);
+    host.put16(pb + 0x9E, 0x800);
+    host.put32(pb + 0x72, pcm);
+    host.put32(pb + 0x76, pcm / 2 + 1000);
+    host.put32(pb + 0x7A, pcm / 2);
+    for (std::uint32_t i = 0; i < 96; ++i) host.put16(pcm + i * 2, static_cast<std::uint16_t>(sample));
+    prepare(pb);
+    auto m = create_microcode(kAxWiiHash, host);
+    m->start();
+    m->mail(0xBABE0000u | static_cast<std::uint32_t>(words.size() * 2));
+    m->mail(0x80000000u | list);
+}
+
+std::int16_t left_out(FakeHost& host, std::uint32_t i) { return static_cast<std::int16_t>(host.get16(0x6000 + i * 4 + 2)); }
+
+// A low-pass filter at a0 = b0 = 0x4000 halves a step's first sample and keeps its history.
+void wii_lowpass() {
+    FakeHost host(0x01800000, 0x04000000);
+    one_voice(host, 8000, {}, [&](std::uint32_t pb) {
+        host.put16(pb + 0xBA, 1);
+        host.put16(pb + 0xBE, 0x4000);
+        host.put16(pb + 0xC0, 0x4000);
+    });
+    check(left_out(host, 0) == 4000 && left_out(host, 1) == 6000 && left_out(host, 2) == 7000,
+          "ax wii lowpass: y = (a0 x + b0 y1) >> 15");
+    check(host.get16(0x2000 + 0xBC) == host.get16(0x6000 + 95 * 4 + 2), "ax wii lowpass: its history is the last output");
+}
+
+// A biquad with b0 = 0x4000 and a1 = 0x2000 adds half the last output to each input.
+void wii_biquad() {
+    FakeHost host(0x01800000, 0x04000000);
+    one_voice(host, 1000, {}, [&](std::uint32_t pb) {
+        host.put16(pb + 0xC2, 1);
+        host.put16(pb + 0xCC, 0x4000);
+        host.put16(pb + 0xD2, 0x2000);
+    });
+    check(left_out(host, 0) == 1000 && left_out(host, 1) == 1500 && left_out(host, 2) == 1750, "ax wii biquad: feedback");
+    check(host.get16(0x2000 + 0xC4) == 1000 && host.get16(0x2000 + 0xC8) == static_cast<std::uint16_t>(left_out(host, 95)),
+          "ax wii biquad: its history is the last input and output");
+}
+
+// A frame over the threshold takes the table's first gains; the next frames below it release.
+void wii_compressor() {
+    FakeHost host(0x01800000, 0x04000000);
+    const std::uint32_t table = 0x9000;
+    for (std::uint32_t i = 0; i < 96; ++i) host.put16(table + i * 2, 0x4000);
+    one_voice(host, 2000, {0xA, 1000, 4, 0x8000, table}, [](std::uint32_t) {});
+    check(left_out(host, 0) == 1000 && left_out(host, 95) == 1000, "ax wii compressor: attack gain");
+    check(host.lines.empty(), "ax wii compressor: logs nothing");
+}
+
 } // namespace
 
 int main() {
@@ -252,6 +368,10 @@ int main() {
     workload();
     wii_protocol();
     wii_voices();
+    wii_mix();
+    wii_lowpass();
+    wii_biquad();
+    wii_compressor();
     if (failures) return 1;
     std::printf("dsp ax: ok\n");
     return 0;
