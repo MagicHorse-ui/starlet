@@ -7,6 +7,7 @@
 #include <iostream>
 #include <mutex>
 #include <memory>
+#include <set>
 #include <future>
 #include <functional>
 #include <deque>
@@ -18,6 +19,13 @@
 
 namespace fake {
 extern bool track_uniforms;
+extern std::array<GLboolean, 4> color_mask;
+extern unsigned alpha_only_draws;
+extern GLenum alpha_only_depth_func, depth_func;
+extern GLboolean alpha_only_depth_mask, depth_mask;
+extern bool alpha_only_blend;
+extern std::array<double, 4> alpha_only_constant;
+extern std::set<GLenum> enabled;
 extern unsigned uniform_updates, negative_uniform_updates, transform_uploads;
 extern starlet::gx::TransformUniforms uploaded_transform;
 extern std::vector<unsigned char> submitted_vertices, split_vertices;
@@ -573,6 +581,27 @@ void program_reuse_across_tev_colours() {
     check(wide>first,"an out-of-range TEV register selects the wrapping program");
     f.bp(0xe2,0x010020);
     check(misses()==wide,"back in range reuses the first program");
+}
+// GX blends colour with the TEV alpha and stores the constant alpha; a destination factor that
+// reads the TEV alpha needs an alpha-only pass for the constant.
+void constant_alpha_with_source_alpha_blend() {
+    GlesLimits limits; limits.direct.shading=DirectShading::fast;
+    GlesRenderer renderer(limits); Fixture f;
+    fake::track_uniforms=true;
+    f.bp(0x43,1); f.bp(0x40,0x17); f.bp(0x41,0xf4b9); f.bp(0x42,0x1c0);
+    const auto draws=fake::draws, alpha_only=fake::alpha_only_draws;
+    renderer.draw_direct(f.decoder.state(),f.command(),f.memory); renderer.wait_until_idle();
+    check(fake::draws==draws+2 && fake::alpha_only_draws==alpha_only+1,"a non-zero constant is stored by an alpha-only second draw");
+    check(fake::alpha_only_depth_func==GL_EQUAL && !fake::alpha_only_depth_mask && !fake::alpha_only_blend,
+          "the alpha pass writes, unblended, where the draw left its depth");
+    check(std::fabs(fake::alpha_only_constant[0]-0xc0/255.0)<1e-6 && fake::alpha_only_constant[1]==0,
+          "the alpha pass outputs the constant");
+    check(fake::color_mask==std::array<GLboolean,4>{{GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE}} && fake::depth_mask &&
+          fake::depth_func==GL_LEQUAL && fake::enabled.count(GL_BLEND),"the draw's own state returns after the alpha pass");
+    f.bp(0x42,0x100);
+    renderer.draw_direct(f.decoder.state(),f.command(),f.memory); renderer.wait_until_idle();
+    check(fake::draws==draws+3 && fake::alpha_only_draws==alpha_only+1,"a zero constant needs no alpha pass");
+    fake::track_uniforms=false;
 }
 void program_follows_lod_bias() {
     GlesLimits limits; limits.direct.shading=DirectShading::fast;
@@ -2987,6 +3016,7 @@ int main() {
         unready_program_policy();
         program_reuse_across_tev_colours();
         program_follows_lod_bias();
+        constant_alpha_with_source_alpha_blend();
         resident_copies(); resident_copy_crops(); resident_copy_palettes(); resident_copy_extension(); resident_copy_chain(); dma_over_resident_copies(); stamped_resident_copies(); written_back_copies(); known_copies();
         z_texture_clear();
         direct_geometry_cache();

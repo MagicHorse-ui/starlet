@@ -77,7 +77,8 @@ struct GlesRasterPlan {
     // writes the constant. Without a second fragment output, a source-alpha source factor is
     // applied by the fragment stage (premultiply 1: a, 2: 1-a) and the source factor becomes one;
     // otherwise the fragment keeps TEV alpha (tev_alpha). alpha_factors: 0 as colour, 1 source
-    // only, 2 zero (TEV alpha with a destination factor that reads it: exact for constant 0).
+    // only, 2 zero (TEV alpha with a destination factor that reads it; the GLES renderer then stores a
+    // non-zero constant with an alpha-only pass).
     std::uint8_t premultiply = 0, alpha_factors = 0;
     bool tev_alpha = false;
     // Fast domain only: fog after TEV and alpha compare. With z the window depth,

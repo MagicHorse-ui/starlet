@@ -116,6 +116,14 @@ std::vector<GLuint> written_targets() {
 // Fences in creation order, and the fences glClientWaitSync waited for.
 std::vector<GLsync> fences, waited_fences;
 GLenum depth_func = GL_LESS;
+std::array<GLboolean, 4> color_mask{{GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE}};
+// Draws that write only alpha: count, and at the last one the depth function, depth mask,
+// blending and constant alpha uniform.
+unsigned alpha_only_draws = 0;
+GLenum alpha_only_depth_func = 0;
+GLboolean alpha_only_depth_mask = GL_TRUE;
+bool alpha_only_blend = false;
+std::array<double, 4> alpha_only_constant{};
 GLboolean depth_mask = GL_TRUE, depth_test = GL_FALSE;
 // While hold_readbacks is set, glReadPixels and glClientWaitSync wait for it to clear;
 // readback_held tells a test that one waits.
@@ -254,7 +262,7 @@ GLenum glClientWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {
     }
     return fake::wait_result;
 }
-void glColorMask(GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha) {}
+void glColorMask(GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha) { fake::color_mask = {{red, green, blue, alpha}}; }
 void glCompileShader(GLuint shader) {}
 GLuint glCreateProgram(void) { return ++fake::next; }
 GLuint glCreateShader(GLenum type) { return ++fake::next; }
@@ -302,6 +310,13 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices
         }
     }
     fake::submitted_index_type = type;
+    if (fake::color_mask == std::array<GLboolean, 4>{{GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE}}) {
+        ++fake::alpha_only_draws;
+        fake::alpha_only_depth_func = fake::depth_func; fake::alpha_only_depth_mask = fake::depth_mask;
+        fake::alpha_only_blend = fake::enabled.count(GL_BLEND) != 0;
+        const auto location = fake::uniform_locations.find({fake::current_program, "uGxConstantAlpha"});
+        if (location != fake::uniform_locations.end()) fake::alpha_only_constant = fake::uniform_values[location->second];
+    }
     ++fake::draws;fake::submitted_index_count=count;
     fake::draw_first = fake::first[fake::bound[3]];
     fake::draw_texture = fake::bound[3];

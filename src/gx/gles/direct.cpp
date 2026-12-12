@@ -3254,6 +3254,25 @@ struct GlesDirect::Impl {
         std::lock_guard<std::mutex> lock(spare_mutex);
         if (spare_segments.size() < 4) spare_segments.push_back(segment_data);
     }
+    // GX blends colour with the TEV alpha and stores the constant alpha. With one fragment output and
+    // a destination factor that reads the TEV alpha, the draw runs again over the pixels it wrote and
+    // stores only the constant.
+    void alpha_pass(Program& p, const DrawStateView& s) {
+        const auto& r = s.raster;
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+        glDisable(GL_BLEND);
+        if (r.depth_test && r.depth_write) { glDepthMask(GL_FALSE); glDepthFunc(GL_EQUAL); }
+        const std::array<float, 3> constant{{s.constant_alpha[0], 0.0f, 0.0f}};
+        if (p.constant_alpha.update(constant)) glUniform3f(p.constant_alpha.location, constant[0], constant[1], constant[2]);
+    }
+    void end_alpha_pass(Program& p, const DrawStateView& s) {
+        const auto& r = s.raster;
+        glColorMask(gl.color_mask[0], gl.color_mask[0], gl.color_mask[0], gl.color_mask[1]);
+        glEnable(GL_BLEND);
+        if (r.depth_test && r.depth_write) { glDepthMask(GL_TRUE); glDepthFunc(gl.depth_func); }
+        if (p.constant_alpha.update(s.constant_alpha))
+            glUniform3f(p.constant_alpha.location, s.constant_alpha[0], s.constant_alpha[1], s.constant_alpha[2]);
+    }
     void draw_segment(const Segment& seg) {
         ++gl_segments;
         const auto& records = seg.records; const auto& states = seg.states; const auto& runs = seg.runs;
@@ -3353,21 +3372,30 @@ struct GlesDirect::Impl {
             }
             texture_current |= r.program->plan->maps;
             // Explicit bounds spare drivers an index scan to find the vertex range.
-            if (r.resident && r.instances) {
-                const auto& g = r.geometry;
-                glDrawElementsInstancedBaseVertex(GL_TRIANGLES, static_cast<GLsizei>(r.count),
-                    g.short_indices ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
-                    reinterpret_cast<const void*>(std::uintptr_t{g.index_offset}), static_cast<GLsizei>(r.instances), g.base_vertex);
-            } else if (r.resident) {
-                const auto& g = r.geometry;
-                glDrawRangeElementsBaseVertex(GL_TRIANGLES, r.low, r.high, static_cast<GLsizei>(r.count),
-                    g.short_indices ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
-                    reinterpret_cast<const void*>(std::uintptr_t{g.index_offset}), g.base_vertex);
-            } else {
-                glDrawRangeElements(GL_TRIANGLES, r.low, r.high, static_cast<GLsizei>(r.count), GL_UNSIGNED_INT,
-                                    reinterpret_cast<const void*>(std::uintptr_t{r.first} * 4));
-            }
+            const auto submit = [&] {
+                if (r.resident && r.instances) {
+                    const auto& g = r.geometry;
+                    glDrawElementsInstancedBaseVertex(GL_TRIANGLES, static_cast<GLsizei>(r.count),
+                        g.short_indices ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
+                        reinterpret_cast<const void*>(std::uintptr_t{g.index_offset}), static_cast<GLsizei>(r.instances), g.base_vertex);
+                } else if (r.resident) {
+                    const auto& g = r.geometry;
+                    glDrawRangeElementsBaseVertex(GL_TRIANGLES, r.low, r.high, static_cast<GLsizei>(r.count),
+                        g.short_indices ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
+                        reinterpret_cast<const void*>(std::uintptr_t{g.index_offset}), g.base_vertex);
+                } else {
+                    glDrawRangeElements(GL_TRIANGLES, r.low, r.high, static_cast<GLsizei>(r.count), GL_UNSIGNED_INT,
+                                        reinterpret_cast<const void*>(std::uintptr_t{r.first} * 4));
+                }
+            };
+            submit();
             ++stats.submissions;
+            if (s.raster.alpha_factors == 2 && r.program->plan->constant_alpha && s.constant_alpha[0] != 0) {
+                alpha_pass(*r.program, s);
+                submit();
+                end_alpha_pass(*r.program, s);
+                ++stats.submissions;
+            }
         };
         const auto lower_part = [&](const Record& r) {
             const auto& raster = seg.raster_states[states[r.state].raster].raster;
