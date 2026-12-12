@@ -8,6 +8,7 @@ set_target_properties(starlet_dsp_recording PROPERTIES CXX_EXTENSIONS OFF POSITI
 # Host models of the DSP microcode (include/starlet/dsp/microcode.hpp); builds on every host.
 add_library(starlet_dsp STATIC
     ax.cpp
+    ax_wii.cpp
     coef_rom.cpp
     jasystem.cpp
     jasystem_later.cpp

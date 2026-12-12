@@ -15,6 +15,8 @@ std::unique_ptr<Microcode> create_jasystem(Host&, const Options&);
 std::unique_ptr<Microcode> create_jasystem_later(Host&, std::uint32_t hash, const Options&);
 // The SDK's AX microcode or its early version, by IRAM hash (ax.cpp).
 std::unique_ptr<Microcode> create_ax(Host&, std::uint32_t hash, const Options&);
+// The Wii SDK's AX microcode at the mailbox, rendering silence (ax_wii.cpp).
+std::unique_ptr<Microcode> create_ax_wii(Host&, const Options&);
 
 #if defined(__GNUC__)
 __attribute__((format(printf, 2, 3)))

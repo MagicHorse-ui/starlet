@@ -20,6 +20,7 @@ constexpr std::uint32_t kTwilightPrincessHash = 0x395266e1;   // Twilight Prince
 constexpr std::uint32_t kGalaxyHash = 0x3591f8b3;             // Super Mario Galaxy (RMGE01)
 constexpr std::uint32_t kAxHash = 0x3ea5d488;                 // the SDK's AX library (Resident Evil 4, GRBE08)
 constexpr std::uint32_t kAxEarlyHash = 0x64bc6168;            // its early version, from MusyX (Mario Party 4, GMPE01)
+constexpr std::uint32_t kAxWiiHash = 0x656c0732;              // the Wii SDK's AX (New Super Mario Bros. Wii, SMNE01)
 
 // What a DSP DMA moves, for a host whose main memory holds it in another byte order: 16-bit
 // samples, one voice block or its first words from its start, or the effect-line table (both in
