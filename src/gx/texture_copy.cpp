@@ -24,7 +24,7 @@ std::size_t texture_copy_bytes(const TextureCopy& p) {
     const int first_row = p.strip ? p.efb.height : 0, end_row = p.strip || p.split ? EfbLayout::rows : p.efb.height;
     if (p.x < 0 || p.y < first_row || p.width <= 0 || p.height <= 0 || p.x > efb_width || p.y > end_row ||
         p.width > efb_width-p.x || p.height > end_row-p.y || width <= 0 || height <= 0 ||
-        (p.strip && (p.depth || p.filtered() || p.clear)) ||
+        (p.strip && (p.depth || p.filtered())) ||
         (p.half_scale && ((p.width & 1) || (p.height & 1))) ||
         (p.format > 1 && (p.format < 3 || p.format > 12)) || (p.depth && !depth_format(p.format)) ||
         (p.format <= 1 && !p.depth && !p.luminance) ||
@@ -78,9 +78,11 @@ TextureCopy plan_texture_copy(const State& state, TextureCopyRegisters r, bool c
     // Rows below the frame take no filter: the blur's strips are written with it off, and the
     // screen-wobble loops only copy one strip past the frame's last rows without reading it.
     if (p.strip) p.filter = {{0, 64, 0}};
-    if (p.strip && clear) throw std::runtime_error("EFB clears below the displayed frame are not implemented");
     texture_copy_bytes(p);
-    if (clear && p.split) {
+    if (clear && p.strip) {
+        p.clear = plan_copy_clear(state, {});
+        p.clear->strip_rectangle = {p.x, p.efb.rows - p.y - p.height, p.width, p.height};
+    } else if (clear && p.split) {
         const int below = p.y + p.height - p.efb.height;
         p.clear = plan_copy_clear(state, {p.x, 0, p.width, p.efb.height - p.y});
         p.clear->strip_rectangle = {p.x, p.efb.strip_height() - below, p.width, below};

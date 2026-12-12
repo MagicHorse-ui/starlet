@@ -1518,6 +1518,8 @@ void main(){
             return a.x == x && a.y == y && a.width == width && a.height == height;
         };
         if (c.rgba6 != p.rgba6 || c.depth > 0xffffff) return false;
+        if (p.strip)
+            return same(c.rectangle, 0, 0, 0, 0) && same(c.strip_rectangle, p.x, EfbLayout::rows - p.y - p.height, p.width, p.height);
         if (!p.split) return same(c.rectangle, p.x, efb_height - p.y - p.height, p.width, p.height) && !c.strip_rectangle.height;
         const int below = p.y + p.height - efb_height;
         return same(c.rectangle, p.x, 0, p.width, efb_height - p.y) &&
@@ -1543,7 +1545,7 @@ void main(){
     std::uint32_t copy_mode(const TextureCopy& p) const {
         return std::uint32_t(p.format) | (std::uint32_t(p.half_scale) << 8) | (std::uint32_t(p.rgba6) << 9) |
                (std::uint32_t(p.luminance) << 10) | (std::uint32_t(p.depth) << 11) | (std::uint32_t(fast_copy(p)) << 12) |
-               (std::uint32_t(p.filtered()) << 13) | (std::uint32_t(p.split) << 16);
+               (std::uint32_t(p.filtered()) << 13) | (std::uint32_t(p.split || p.strip) << 16);
     }
     // Resident copies queued while nothing else has reached the renderer: the EFB they read is
     // the same. Copies whose pass differs only in its target render in one pass (flush_copies).
@@ -1600,9 +1602,9 @@ void main(){
     void resident_pass(const TextureCopy* plans, const GlesDirect::ResidentTarget* targets, unsigned count) {
         const TextureCopy& p = plans[0];
         const bool fast = fast_copy(p);
-        if (p.strip && !blit_copy(p))
-            throw std::runtime_error("EFB copies below the displayed frame need the fast blit");
-        if (p.split && fast && !blit_copy(p))
+        // The program reads rows below the frame from the strip's target, as for a split copy.
+        const bool below = p.split || p.strip;
+        if (below && fast && !blit_copy(p))
             throw std::runtime_error("fast EFB copies into the rows below the frame need the blit");
         if (count > 1) attach_merged(targets, count);
         const GLuint destination = count > 1 ? merge_framebuffer : targets[0].framebuffer;
@@ -1640,7 +1642,7 @@ void main(){
             else pipeline.fragment = "#version 310 es\nprecision highp float;\nprecision highp int;\n#define FORMAT " + std::to_string(int(p.format)) +
                 "\n#define HALF " + std::to_string(int(p.half_scale)) + "\n#define RGBA6 " + std::to_string(int(p.rgba6)) +
                 "\n#define LUMINANCE " + std::to_string(int(p.luminance)) + "\n#define DEPTH " + std::to_string(int(p.depth)) +
-                "\n#define FILTER " + std::to_string(int(p.filtered())) + "\n#define SPLIT " + std::to_string(int(p.split)) + R"GLSL(
+                "\n#define FILTER " + std::to_string(int(p.filtered())) + "\n#define SPLIT " + std::to_string(int(below)) + R"GLSL(
 uniform highp sampler2D uImage;
 #if SPLIT
 uniform highp sampler2D uStrip;
@@ -1713,7 +1715,7 @@ void main(){
             ++stats.shader_compiles;
             glUseProgram(created.name);
             glUniform1i(glGetUniformLocation(created.name, "uImage"), 0);
-            if (p.split) glUniform1i(glGetUniformLocation(created.name, "uStrip"), 1);
+            if (below) glUniform1i(glGetUniformLocation(created.name, "uStrip"), 1);
             created.rect = glGetUniformLocation(created.name, "uRect");
             created.filter = glGetUniformLocation(created.name, "uFilter");
             created.rows = glGetUniformLocation(created.name, "uRows");
@@ -1731,7 +1733,7 @@ void main(){
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_GREEN);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_BLUE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
         }
-        if (p.split) {
+        if (below) {
             glActiveTexture(GL_TEXTURE1);
             glBindSampler(1, 0);
             glBindTexture(GL_TEXTURE_2D, p.depth ? strip_depth : strip_color);

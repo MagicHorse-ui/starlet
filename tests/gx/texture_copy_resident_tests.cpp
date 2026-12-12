@@ -174,6 +174,13 @@ void clipped_plan() {
     r.size = 0x4a000000u | (99u << 10) | 99u;
     const auto inside = plan_texture_copy(decoder.state(), r, true);
     require(!inside.split && inside.clear && !inside.clear->strip_rectangle.height, "copy inside the frame is not split");
+    // A clearing copy wholly below the frame clears only the strip's rows.
+    r.source = 0x49000000u | (500u << 10); r.size = 0x4a000000u | (15u << 10) | 63u;
+    const auto below_frame = plan_texture_copy(decoder.state(), r, true);
+    require(below_frame.strip && below_frame.clear && !below_frame.clear->rectangle.height &&
+            below_frame.clear->strip_rectangle.y == EfbLayout::rows - 516 && below_frame.clear->strip_rectangle.height == 16 &&
+            below_frame.clear->strip_rectangle.width == 64 && texture_copy_bytes(below_frame) == 3 * below_frame.stride + 8 * 32,
+            "strip clear rectangle");
     r.source = 0x49000000u | 400u; r.size = 0x4a000000u | (99u << 10) | 399u; r.command = 0x52010070u;
     const auto wide = plan_texture_copy(decoder.state(), r, false);
     require(wide.x == 400 && wide.width == EfbLayout::width - 400 && wide.height == 100, "rectangle cut to the frame's right edge");
