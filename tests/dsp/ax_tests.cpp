@@ -156,6 +156,61 @@ void workload() {
     check(acks && got == expected && host.lines.empty(), "ax: the workload renders as before");
 }
 
+// One looping ADPCM voice from ARAM over a short loop, so the accelerator crosses frame headers,
+// reaches the end address and reloads the loop context several times in eight frames.
+void adpcm_loop() {
+    FakeHost host;
+    std::uint32_t state = 0x1357;
+    for (std::uint32_t i = 0; i < 0x2000; ++i) {
+        state = state * 1664525u + 1013904223u;
+        host.aram_bytes[i] = static_cast<std::uint8_t>(state >> 12);
+    }
+    for (std::uint32_t frame = 0; frame < 0x2000; frame += 8) host.aram_bytes[frame] &= 0x3B;   // predictors 0-3, scales up to 11
+    constexpr std::uint32_t list = 0x1000, studio = 0x1800, pb = 0x2000, output = 0x13000, sbuffer = 0x12000;
+    const auto field = [&](std::uint32_t word, std::uint16_t v) { host.put16(pb + word * 2, v); };
+    const auto field32 = [&](std::uint32_t word, std::uint32_t v) { host.put32(pb + word * 2, v); };
+    field32(0x02, pb);
+    field(0x06, 0x0001);   // main left
+    field(0x07, 1);
+    field(0x09, 0x7FFF);
+    field(0x37, 1);                  // looping
+    field(0x38, 0x0000);             // ADPCM
+    field32(0x39, 0x0102);           // loop start, in nibbles
+    field32(0x3B, 0x01FF);           // end
+    field32(0x3D, 0x0002);           // current
+    const std::int16_t coefs[16] = {0x0800, 0, 0x1000, -0x0800, 0x0C00, -0x0400, 0x0600, 0x0200,
+                                    0x0E00, -0x0600, 0x0400, 0x0400, 0x0A00, -0x0200, 0x0700, 0x0100};
+    for (std::uint32_t i = 0; i < 16; ++i) field(0x3F + i, static_cast<std::uint16_t>(coefs[i]));
+    field(0x50, host.aram_bytes[0]);
+    field32(0x53, 0x00014000);       // ratio 1.25
+    field(0x5A, host.aram_bytes[0x80]);
+    field(0x5B, 0x0100);
+    field(0x5C, 0xFF00);
+    const std::uint16_t words[] = {
+        0x0, static_cast<std::uint16_t>(studio >> 16), static_cast<std::uint16_t>(studio),
+        0x2, 0, static_cast<std::uint16_t>(pb), 0x3,
+        0xE, static_cast<std::uint16_t>(sbuffer >> 16), static_cast<std::uint16_t>(sbuffer),
+        static_cast<std::uint16_t>(output >> 16), static_cast<std::uint16_t>(output), 0xF};
+    for (std::uint32_t i = 0; i < sizeof words / sizeof words[0]; ++i) host.put16(list + i * 2, words[i]);
+
+    auto m = create_microcode(kAxHash, host);
+    m->start();
+    std::uint32_t loops = 0, last = 0;
+    for (int frame = 0; frame < 8; ++frame) {
+        m->mail(0xBABE0000u | static_cast<std::uint32_t>(sizeof words));
+        m->mail(list);
+        m->mail(0xCDD10000u);
+        const std::uint32_t current = host.get32(pb + 0x3D * 2);
+        loops += current < last;
+        last = current;
+    }
+    const std::uint32_t got = microcode_hash(host.main.data(), static_cast<std::uint32_t>(host.main.size()));
+    const std::uint32_t expected = 0xB4835497u;   // also before the accelerator was shared with the Wii model
+    if (got != expected) std::fprintf(stderr, "ax adpcm loop hash %08x, expected %08x\n", got, expected);
+    check(loops >= 2, "ax adpcm: the voice loops");
+    check(got == expected && host.lines.empty(), "ax adpcm: a looping ADPCM voice renders as before");
+}
+
 void wii_protocol() {
     FakeHost host;
     auto m = create_microcode(kAxWiiHash, host);
@@ -366,6 +421,7 @@ int main() {
     coefficients();
     protocol();
     workload();
+    adpcm_loop();
     wii_protocol();
     wii_voices();
     wii_mix();
