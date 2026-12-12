@@ -424,7 +424,8 @@ private:
         };
         const u16 type = be16(pb + kPbSrcType);
         if (type == kSrcPolyphase || type == kSrcLinear) {
-            const u32 ratio = be32(pb + kPbSrcRatio);
+            // Bounds the work per frame: a voice plays at most four times faster.
+            const u32 ratio = std::min<u32>(be32(pb + kPbSrcRatio), 0x40000);
             u32 position = be16(pb + kPbSrcFrac);
             const s16* coefs = coef_ + std::min<u16>(be16(pb + kPbCoefSelect), 2) * 0x200;
             for (u32 i = 0; i < kSamples; ++i) {
