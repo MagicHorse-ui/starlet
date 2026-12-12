@@ -21,3 +21,10 @@ target_compile_features(starlet_aurora_ui_blur_tests PRIVATE cxx_std_17)
 target_include_directories(starlet_aurora_ui_blur_tests PRIVATE
                            "${PROJECT_SOURCE_DIR}/integrations/aurora/starlet_backend")
 add_test(NAME starlet_aurora_ui_blur COMMAND starlet_aurora_ui_blur_tests)
+
+add_executable(starlet_aurora_rmlui_recording_tests rmlui_recording_tests.cpp
+               "${PROJECT_SOURCE_DIR}/integrations/aurora/starlet_backend/rmlui_recording.cpp")
+target_compile_features(starlet_aurora_rmlui_recording_tests PRIVATE cxx_std_17)
+target_include_directories(starlet_aurora_rmlui_recording_tests PRIVATE
+                           "${PROJECT_SOURCE_DIR}/integrations/aurora/starlet_backend")
+add_test(NAME starlet_aurora_rmlui_recording COMMAND starlet_aurora_rmlui_recording_tests)

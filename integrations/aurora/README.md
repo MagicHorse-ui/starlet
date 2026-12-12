@@ -31,14 +31,15 @@ cmake -S . -B build -DAURORA_STARLET_DIR="$PWD/extern/starlet" -DSTARLET_HOST=OF
 
 Without `AURORA_STARLET_DIR` the hooks compile to nothing. With it, `AURORA_RENDERER=starlet`:
 
-- creates the SDL3 window with `SDL_WINDOW_OPENGL` and OpenGL ES 3.1 attributes;
+- creates the SDL3 window with `SDL_WINDOW_OPENGL` and OpenGL ES 3.1 attributes, and again without a
+  stencil buffer if that fails;
 - skips Dawn, `gfx::initialize`, the render worker and ImGui;
 - draws RmlUi with the bridge's render interface when Aurora is built with `AURORA_ENABLE_RMLUI`;
 - drains the GX FIFO on the calling thread into the bridge;
 - presents each frame letterboxed 4:3 from the bridge's GL thread with `SDL_GL_SwapWindow`.
 
 `AURORA_STARLET_VSYNC=1` sets swap interval 1; the default is 0.
-`AURORA_STARLET_UI_EFFECTS=0` draws RmlUi without offscreen layers, filters or clip masks.
+`AURORA_STARLET_UI_EFFECTS=0` draws RmlUi as before effects existed: no offscreen layers, filters or clip masks.
 
 The game needs `aurora_starlet_note_write` in its `DC*Range` functions (see the guide), except on
 `3227d76`, whose patch reports them in Aurora.

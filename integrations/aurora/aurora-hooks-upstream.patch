@@ -22,8 +22,8 @@ under Starlet. RmlUi and ImGui are not available under Starlet.
  lib/dolphin/gx/GXTransform.cpp               |  7 ++-
  lib/gx/fifo.cpp                              |  8 ++-
  lib/starlet_stub/starlet_backend/backend.hpp | 16 ++++++
- lib/window.cpp                               | 30 +++++++++-
- 9 files changed, 164 insertions(+), 22 deletions(-)
+ lib/window.cpp                               | 36 +++++++++++-
+ 9 files changed, 170 insertions(+), 22 deletions(-)
  create mode 100644 lib/starlet_stub/starlet_backend/backend.hpp
 
 diff --git a/cmake/aurora_gx.cmake b/cmake/aurora_gx.cmake
@@ -350,7 +350,7 @@ index 0000000..e7ffa84
 +inline void note_display_list(const void*, std::size_t) {}
 +} // namespace aurora::starlet_backend
 diff --git a/lib/window.cpp b/lib/window.cpp
-index f0674e1..bca3a31 100644
+index f0674e1..82fc8d6 100644
 --- a/lib/window.cpp
 +++ b/lib/window.cpp
 @@ -11,6 +11,9 @@
@@ -393,7 +393,7 @@ index f0674e1..bca3a31 100644
    if (width < 640) {
      width = 640;
    }
-@@ -411,7 +437,9 @@ bool create_window(AuroraBackend backend) {
+@@ -411,9 +437,17 @@ bool create_window(AuroraBackend backend) {
        SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, SDL_GetError());
    TRY(SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, flags), "Failed to set {}: {}",
        SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, SDL_GetError());
@@ -403,7 +403,15 @@ index f0674e1..bca3a31 100644
 +                             backend != BACKEND_NULL && !starlet),
        "Failed to set {}: {}", SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN, SDL_GetError());
    g_window = SDL_CreateWindowWithProperties(props);
++  if (g_window == nullptr && starlet) {
++    // Without a stencil buffer the UI's clip masks fall back to rectangles.
++    Log.warn("Could not create the window ({}); retrying without a stencil buffer", SDL_GetError());
++    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
++    g_window = SDL_CreateWindowWithProperties(props);
++  }
    if (g_window == nullptr) {
+     Log.error("Failed to create window: {}", SDL_GetError());
+     return false;
 -- 
 2.56.0
 
@@ -470,7 +478,7 @@ index e7ffa84..af0ff30 100644
 +inline bool overlay_event(const union SDL_Event&) { return false; }
  } // namespace aurora::starlet_backend
 diff --git a/lib/window.cpp b/lib/window.cpp
-index bca3a31..b3774bd 100644
+index 82fc8d6..c3a84c6 100644
 --- a/lib/window.cpp
 +++ b/lib/window.cpp
 @@ -211,6 +211,9 @@ void sync_paused() {
@@ -494,23 +502,25 @@ Subject: [PATCH 3/4] Draw RmlUi through the Starlet bridge under
  AURORA_RENDERER=starlet
 
 ---
- cmake/aurora_gx.cmake                        |  3 ++
+ cmake/aurora_gx.cmake                        |  5 +++
  lib/aurora.cpp                               | 11 +++++++
  lib/rmlui.cpp                                | 33 ++++++++++++++++----
  lib/rmlui.hpp                                |  3 ++
  lib/starlet_stub/starlet_backend/backend.hpp |  6 ++++
- 5 files changed, 50 insertions(+), 6 deletions(-)
+ 5 files changed, 52 insertions(+), 6 deletions(-)
 
 diff --git a/cmake/aurora_gx.cmake b/cmake/aurora_gx.cmake
-index 417b48f..0cd8aad 100644
+index 417b48f..abda4d8 100644
 --- a/cmake/aurora_gx.cmake
 +++ b/cmake/aurora_gx.cmake
-@@ -72,6 +72,9 @@ if (AURORA_STARLET_DIR)
+@@ -72,6 +72,11 @@ if (AURORA_STARLET_DIR)
      foreach (_name aurora_stream backend host_memory issues overlay texture_convert)
          list(APPEND _starlet_bridge_sources "${AURORA_STARLET_BRIDGE_DIR}/starlet_backend/${_name}.cpp")
      endforeach ()
 +    if (AURORA_ENABLE_RMLUI)
-+        list(APPEND _starlet_bridge_sources "${AURORA_STARLET_BRIDGE_DIR}/starlet_backend/rmlui.cpp")
++        foreach (_name rmlui rmlui_gl rmlui_recording)
++            list(APPEND _starlet_bridge_sources "${AURORA_STARLET_BRIDGE_DIR}/starlet_backend/${_name}.cpp")
++        endforeach ()
 +    endif ()
      target_sources(aurora_gx PRIVATE ${_starlet_bridge_sources})
      # The bridge reaches Aurora's internal headers through lib/.

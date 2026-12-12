@@ -15,8 +15,9 @@
 // brightness) is folded into its parent and never drawn offscreen. Layers that read nothing from
 // the window, such as box-shadow, render before the window's pass.
 //
-// With effects off, opacity and brightness scale the colours of the layer's draws, other filters
-// and clip masks are ignored, and box-shadow renders without blur.
+// With effects off, layers are never drawn offscreen: opacity and brightness scale the colours of
+// the layer's draws, other filters, clip masks and mask images are ignored, and box-shadow draws
+// straight into its texture, without blur.
 namespace aurora::starlet_backend::rmlui {
 
 struct Frame;

@@ -96,8 +96,11 @@ the size of the UI viewport (RGBA8, plus one shared 8-bit stencil buffer when a 
 and the targets are freed after the UI is hidden or about 600 frames without layers. A layer whose
 filters only scale its colours (`brightness`, or `opacity` over a single draw) is folded into its
 parent instead. Layers that read nothing from the window, such as `box-shadow` and filtered
-elements, render before the window's render pass; `backdrop-filter` reads the window mid-pass.
-`AURORA_STARLET_UI_EFFECTS=0` turns effects off: no offscreen layers and no window stencil.
+elements, render before the window's render pass, up to two that composite into the window per
+frame; `backdrop-filter` reads the window mid-pass. Each effect program links on first use; one that
+fails is logged once and its filter is skipped.
+`AURORA_STARLET_UI_EFFECTS=0` turns effects off and draws as before effects existed: no layer
+targets and no window stencil, and `box-shadow` draws straight into its texture.
 On Mali-G31 (libmali r20p0) at 640x480, a settings window with box-shadows took about 0.5 ms more
 per frame with effects on than off, and five targets (6.3 MB) at its peak.
 
@@ -108,9 +111,9 @@ per frame with effects on than off, and five targets (6.3 MB) at its peak.
 | `box-shadow` | Drawn, blurred | Drawn; a blurred shadow has a hard edge |
 | `opacity` and `brightness` filters | Applied to the flattened layer | Applied to the colour of each draw, so overlapping children show through each other |
 | `blur`, `drop-shadow`, `contrast`, `invert`, `grayscale`, `sepia`, `hue-rotate`, `saturate` | Drawn | Ignored |
-| `backdrop-filter` | Drawn | Ignored |
+| `backdrop-filter` | Drawn | `opacity` and `brightness` scale everything drawn before the element; others ignored |
 | Clip masks (`border-radius` with `overflow: hidden`, `clip-path`) | Stencil; rectangles if the window has no stencil buffer | Rectangular clipping only |
-| `mask-image` | Drawn | Ignored |
+| `mask-image` | Drawn | Not applied; the mask image is drawn as content |
 | Aurora's `glass` filter, other shaders | Not drawn; the log names them | Not drawn |
 | Blend modes | Normal blending, and replace for RmlUi's own layer copies | Normal blending only |
 

@@ -1,7 +1,7 @@
 #pragma once
 
 // Gaussian blur parameters for RmlUi filters, following RmlUi's GL3 renderer.
-// Copyright (c) 2019-2026 The RmlUi Team, and contributors. MIT License, see rmlui.cpp.
+// Copyright (c) 2019-2026 The RmlUi Team, and contributors. MIT License, see rmlui_gl.cpp.
 
 #include <algorithm>
 #include <array>
