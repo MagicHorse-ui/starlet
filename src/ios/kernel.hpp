@@ -15,7 +15,7 @@ namespace starlet::ios {
 enum Command : std::uint32_t { kOpen = 1, kClose = 2, kRead = 3, kWrite = 4, kSeek = 5, kIoctl = 6, kIoctlv = 7, kReply = 8 };
 
 // IOS kernel errors.
-constexpr std::int32_t kOk = 0, kEAccess = -1, kEExist = -2, kEInval = -4, kENoent = -6, kEMax = -8;
+constexpr std::int32_t kOk = 0, kEAccess = -1, kEExist = -2, kEInval = -4, kENoent = -6, kEMax = -5;
 
 struct Vec {
     std::uint32_t address = 0, size = 0;   // physical
@@ -84,7 +84,9 @@ std::uint32_t load32(std::uint32_t physical);
 void store32(std::uint32_t physical, std::uint32_t value);
 // Writes a value into an output vector of at least 4 bytes; false if it is too small.
 bool put32(const Vec&, std::uint32_t value);
-std::string string_at(std::uint32_t physical, std::uint32_t max);
+// The NUL-terminated string at an address; false when it is outside RAM or has no NUL in its
+// first max bytes.
+bool string_at(std::uint32_t physical, std::uint32_t max, std::string& out);
 // Writes guest memory after Host::before_write. False when the range is outside RAM.
 bool write_guest(std::uint32_t physical, const void* data, std::uint32_t size);
 

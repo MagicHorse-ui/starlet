@@ -1,6 +1,7 @@
 // /dev/stm: power and reset. The event hook stays pending until the hook is released, since
-// nobody presses the console's buttons; the immediate commands (dimming, LED, shutdown) are
-// accepted and ignored. After WiiBrew's /dev/stm pages.
+// nobody presses the console's buttons; screen dimming and the disc slot LED are accepted and
+// ignored, and every other command (reset, shutdown, idle mode) fails. Ioctl numbers after
+// WiiBrew's /dev/stm pages.
 #include "kernel.hpp"
 
 #include <optional>
@@ -13,7 +14,11 @@ std::optional<Request> hook;
 class EventHook final : public Handle {
 public:
     Result ioctl(const Request& r) override {
-        if (r.arg[0] != 0x1000 || hook) return done(kEExist);
+        if (r.arg[0] != 0x1000) {
+            log("IOS: /dev/stm/eventhook ioctl %x unknown\n", r.arg[0]);
+            return done(kEInval);
+        }
+        if (hook) return done(kEExist);
         hook = r;
         return later();
     }
@@ -22,13 +27,21 @@ public:
 class Immediate final : public Handle {
 public:
     Result ioctl(const Request& r) override {
-        if (r.arg[0] == 0x3002 && hook) {   // release the event hook
-            complete(*hook, 0);
-            hook.reset();
-        } else if (r.arg[0] != 0x3002 && r.arg[0] != 0x5001 && r.arg[0] != 0x6002) {
-            log("IOS: /dev/stm/immediate ioctl %x\n", r.arg[0]);
+        switch (r.arg[0]) {
+        case 0x3002:   // Release: the event hook returns
+            if (hook) {
+                complete(*hook, 0);
+                hook.reset();
+            }
+            return done(kOk);
+        case 0x5001:   // VIDimming
+        case 0x6001:   // LEDFlash
+        case 0x6002:   // LEDMode
+            return done(kOk);
+        default:
+            log("IOS: /dev/stm/immediate ioctl %x not served\n", r.arg[0]);
+            return done(kEInval);
         }
-        return done(kOk);
     }
 };
 

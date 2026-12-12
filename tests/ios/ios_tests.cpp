@@ -139,6 +139,7 @@ ios::Title test_title() {
     ios::Title t;
     t.id = kTitleId;
     t.group = 0x3031;
+    t.partition = 0x50000;
     t.ticket.assign(0x2A4, 0);
     t.tmd.assign(0x1E4 + 36, 0);
     for (int i = 0; i < 8; ++i) t.tmd[0x18C + i] = std::uint8_t(kTitleId >> (56 - 8 * i));
@@ -185,6 +186,8 @@ void kernel_and_es() {
     check(!std::strcmp(reinterpret_cast<const char*>(&host.ram[0xB200]), "/title/00010000/53545354/data"), "data folder name");
     check(ioctlv(es, 0x10, {{0xB100, 8}}, {{0xB300, 4}}) == 0 && host.get32(0xB300) == 1, "contents count");
     check(ioctlv(es, 0x7F, {}, {}) == -1017, "unknown es ioctlv");
+    check(call(7, es, {0x20, 0xFFFFFFFF, 2, 0xA000}) == -4, "ioctlv vector counts that wrap");
+    check(call(7, es, {0x20, 40, 30, 0xA000}) == -4, "more than 64 ioctlv vectors");
     check(call(2, es, {}) == 0, "close");
     check(call(3, es, {0xB000, 4}) == -4, "a closed descriptor");
     check(host.writes > 0, "replies are announced as writes");
@@ -192,8 +195,10 @@ void kernel_and_es() {
     std::vector<std::int32_t> held;
     for (std::int32_t fd; (fd = open("/dev/es")) >= 0;) held.push_back(fd);
     check(held.size() == 24, "descriptor limit");
-    check(open("/dev/es") == -8, "no descriptor left");
+    check(open("/dev/es") == -5, "no descriptor left");
     for (std::int32_t fd : held) call(2, fd, {});
+    const std::string long_path = "/dev/es" + std::string(64, 'x');
+    check(open(long_path.c_str()) == -4, "a path with no end in 64 bytes");
 }
 
 void fs(const Folder& nand) {
@@ -232,6 +237,26 @@ void fs(const Folder& nand) {
     check(open("/title/../../etc/passwd", 1) == -101, "no way out of the NAND");
     check(open("relative", 1) == -101, "paths are absolute");
 
+    for (const char* top : {"/", "/shared2", "/tmp", "//"}) {
+        host.put(0xC400, top);
+        check(call(6, dev, {0x07, 0xC400, 64, 0, 0}) == -101, "Delete of a folder the NAND folder maps to");
+        host.put(0xC440, "/moved");
+        check(call(6, dev, {0x08, 0xC400, 128, 0, 0}) == -101, "Rename of a folder the NAND folder maps to");
+    }
+    check(exists(nand.at("data/save.bin")) && exists(nand.at("sys/SYSCONF")) && exists(nand.at("tmp")),
+          "the NAND folder survives");
+    std::strcpy(reinterpret_cast<char*>(attr + 6), "/");
+    host.put(0xC000, attr, sizeof attr);
+    check(call(6, dev, {0x03, 0xC000, sizeof attr, 0, 0}) == -101, "CreateDirectory of the top");
+    const std::string long_path = "/tmp/" + std::string(70, 'x');
+    host.put(0xC400, long_path.c_str());
+    check(call(6, dev, {0x07, 0xC400, 64, 0, 0}) == -101, "a path past 64 bytes is refused, not cut");
+
+    const std::int32_t big = open("/shared2/sys/SYSCONF", 1);
+    check(call(3, big, {0xC700, 0x200000}) == -101, "a read larger than memory");
+    check(call(3, big, {0xFFFFFF00, 0x200}) == -101, "a read past the end of memory");
+    call(2, big, {});
+
     host.put(0xC500, "/title/00010000/53545354/data");
     host.put32(0xC580, 8);
     check(ioctlv(dev, 0x04, {{0xC500, 64}, {0xC580, 4}}, {{0xC600, 64}, {0xC680, 4}}) == 0, "ReadDirectory");
@@ -260,6 +285,24 @@ void drive() {
     check(call(6, di, {0x71, 0xD000, 0x20, 0xD200, 0x40}) == 2, "Read without a volume fails");
     host.put32(0xD000, 0xE0000000);
     check(call(6, di, {0xE0, 0xD000, 0x20, 0xD300, 4}) == 1 && host.get32(0xD300) == 0x052100, "RequestError");
+
+    host.put32(0xD000, 0x8D000000);
+    host.put32(0xD004, 0x08000000);
+    check(call(6, di, {0x8D, 0xD000, 0x20, 0xD200, 0x08000000}) == 0x20, "a read larger than memory");
+    host.put32(0xD004, 0x40);
+    check(call(6, di, {0x8D, 0xD000, 0x20, 0xD200, 0x20}) == 0x20, "a read larger than its buffer");
+    host.put32(0xD000, 0x55000000);
+    check(call(6, di, {0x55, 0xD000, 0x20, 0, 0}) == 2, "an unknown command fails");
+    host.put32(0xD000, 0xE0000000);
+    check(call(6, di, {0xE0, 0xD000, 0x20, 0xD300, 4}) == 1 && host.get32(0xD300) == 0x052000, "as an invalid command");
+
+    host.put32(0xD400, 0x8B000000);
+    host.put32(0xD404, 0x50000 >> 2);
+    check(ioctlv(di, 0x8B, {{0xD400, 0x20}}, {{0x20000, 0x100}, {0xD600, 0x20}}) == 0x20, "a TMD buffer too small");
+    check(ioctlv(di, 0x8B, {{0xD400, 0x20}}, {{0x20000, 0x49E4}, {0xD600, 0x20}}) == 1, "OpenPartition");
+    check(host.get32(0x20000 + 0x18C) == 0x00010000 && host.get32(0xD600) == 0, "the DATA partition's TMD");
+    host.put32(0xD404, 0x60000 >> 2);
+    check(ioctlv(di, 0x8B, {{0xD400, 0x20}}, {{0x20000, 0x49E4}, {0xD600, 0x20}}) == 2, "another partition");
     call(2, di, {});
 }
 
@@ -277,6 +320,8 @@ void power() {
     check(!host.wait(at, 1000000000), "the event hook waits for a button");
     check(call(6, immediate, {0x3002, 0, 0, 0, 0}) == 0, "release the hook");
     check(host.wait(at) && host.get32(at + 4) == 0, "the hook returns once released");
+    check(call(6, immediate, {0x2001, 0, 0, 0, 0}) == -4, "HotReset is not served");
+    check(call(6, hook, {0x1234, 0, 0, 0, 0}) == -4, "an unknown event hook ioctl");
     call(2, hook, {});
     call(2, immediate, {});
 }
@@ -319,6 +364,15 @@ public:
 private:
     // A transfer left pending until the controller has a packet.
     std::vector<std::uint8_t> read(std::uint8_t endpoint) {
+        const std::uint32_t at = post(endpoint), buffer = endpoint == 0x81 ? 0xE100 : 0xE200;
+        check(host.wait(at), "a Bluetooth read is answered");
+        const std::int32_t n = static_cast<std::int32_t>(host.get32(at + 4));
+        check(n > 0, "a Bluetooth read returns data");
+        return std::vector<std::uint8_t>(host.ram.begin() + buffer, host.ram.begin() + buffer + n);
+    }
+
+public:
+    std::uint32_t post(std::uint8_t endpoint) {
         const bool events = endpoint == 0x81;
         const std::uint32_t at = events ? 0x7E00 : 0x7E80, vectors = events ? 0xE900 : 0xEA00, buffer = events ? 0xE100 : 0xE200;
         host.ram[vectors + 0x40] = endpoint;
@@ -335,11 +389,10 @@ private:
         host.put32(at + 24, vectors);
         host.forget(at);
         ios::submit(at);
-        check(host.wait(at), "a Bluetooth read is answered");
-        const std::int32_t n = static_cast<std::int32_t>(host.get32(at + 4));
-        check(n > 0, "a Bluetooth read returns data");
-        return std::vector<std::uint8_t>(host.ram.begin() + buffer, host.ram.begin() + buffer + n);
+        return at;
     }
+
+private:
     std::int32_t fd_;
 };
 
@@ -362,11 +415,25 @@ void accept_channel(Stack& stack, std::uint16_t psm, std::uint16_t ours) {
 }
 
 void bluetooth() {
+    const std::int32_t closing = open("/dev/usb/oh1/57e/305");
+    const std::uint32_t pending = Stack(closing).post(0x82);
+    check(!host.wait(pending, 100000000), "an ACL read waits for a packet");
+    call(2, closing, {});
+    check(host.wait(pending) && host.get32(pending + 4) == std::uint32_t(-4), "close answers the reads left");
+
     const std::int32_t fd = open("/dev/usb/oh1/57e/305");
     check(fd >= 0, "open the Bluetooth controller");
     Stack stack(fd);
-    stack.command(0x0C03);
+    stack.command(0x1009);
+    for (int i = 0; i < 300; ++i) stack.command(0x0C03);
     std::vector<std::uint8_t> e = stack.event();
+    check(e[0] == 0x0E && le16(e, 3) == 0x0C03, "unread events past the limit drop the oldest");
+    for (int i = 1; i < 256; ++i) stack.event();
+    stack.command(0x0C99);
+    e = stack.event();
+    check(e[0] == 0x0E && le16(e, 3) == 0x0C99 && e[5] == 0x01, "an unknown HCI command fails");
+    stack.command(0x0C03);
+    e = stack.event();
     check(e[0] == 0x0E && le16(e, 3) == 0x0C03 && e[5] == 0, "Reset completes");
     stack.command(0x1009);
     e = stack.event();
@@ -384,6 +451,9 @@ void bluetooth() {
     check(stack.event()[0] == 0x12, "Role_Change");
     e = stack.event();
     check(e[0] == 0x03 && e[2] == 0, "Connection_Complete");
+    stack.send_signal(0x06, 0x41, {});
+    std::vector<std::uint8_t> reject = stack.acl();
+    check(reject.size() >= 10 && reject[8] == 0x01 && reject[9] == 0x41, "a signal too short for its code is rejected");
 
     accept_channel(stack, 0x11, 0x0050);
     accept_channel(stack, 0x13, 0x0051);

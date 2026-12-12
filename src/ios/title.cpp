@@ -30,6 +30,7 @@ Title read_title(disc::DiscImage& image) {
             const std::uint64_t tmd_at = std::uint64_t(be32(header + 0x2A8)) << 2;
             if (tmd_size < 0x1E4 || tmd_size > 0x49E4) throw disc::DiscError("the DATA partition's TMD is damaged");
             Title title;
+            title.partition = partition;
             title.ticket.assign(header, header + 0x2A4);
             title.tmd.resize(tmd_size);
             image.read(partition + tmd_at, title.tmd.data(), tmd_size);

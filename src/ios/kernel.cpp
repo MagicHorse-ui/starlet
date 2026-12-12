@@ -13,6 +13,7 @@ namespace starlet::ios {
 namespace {
 
 constexpr int kMaxFds = 24;
+constexpr std::uint32_t kMaxPath = 64, kMaxVectors = 64;
 constexpr std::uint64_t kRequestNs = 20000;   // a typical request's turnaround
 
 std::map<std::string, Service*> services;
@@ -38,7 +39,11 @@ void finish(const Request& r, std::int32_t value, std::uint64_t delay_ns) {
 }
 
 Result open(Request& r) {
-    const std::string path = string_at(r.arg[0], 64);
+    std::string path;
+    if (!string_at(r.arg[0], kMaxPath, path)) {
+        log("IOS: open of a path without an end in %u bytes\n", kMaxPath);
+        return done(kEInval);
+    }
     const std::uint32_t mode = r.arg[1];
     int fd = 0;
     while (fd < kMaxFds && fds[fd]) ++fd;
@@ -70,8 +75,9 @@ Result dispatch(Request& r) {
     case kSeek: return h.seek(r);
     case kIoctl: return h.ioctl(r);
     case kIoctlv: {
+        if (r.arg[1] > kMaxVectors || r.arg[2] > kMaxVectors - r.arg[1]) return done(kEInval);
         const std::uint32_t count = r.arg[1] + r.arg[2];
-        for (std::uint32_t i = 0; i < count && i < 64; ++i) {
+        for (std::uint32_t i = 0; i < count; ++i) {
             const Vec v{load32(r.arg[3] + i * 8), load32(r.arg[3] + i * 8 + 4)};
             (i < r.arg[1] ? r.in : r.io).push_back(v);
         }
@@ -149,14 +155,15 @@ bool put32(const Vec& v, std::uint32_t value) {
                                std::uint8_t(value)};
     return v.size >= 4 && write_guest(v.address, b, 4);
 }
-std::string string_at(std::uint32_t physical, std::uint32_t max) {
-    std::string s;
+bool string_at(std::uint32_t physical, std::uint32_t max, std::string& out) {
+    out.clear();
     for (std::uint32_t i = 0; i < max; ++i) {
         const std::uint8_t* p = bytes(physical + i, 1);
-        if (!p || !*p) break;
-        s.push_back(static_cast<char>(*p));
+        if (!p) return false;
+        if (!*p) return true;
+        out.push_back(static_cast<char>(*p));
     }
-    return s;
+    return false;
 }
 
 bool write_guest(std::uint32_t physical, const void* data, std::uint32_t size) {

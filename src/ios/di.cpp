@@ -4,13 +4,14 @@
 #include "kernel.hpp"
 
 #include <algorithm>
-#include <cstring>
 #include <vector>
 
 namespace starlet::ios {
 namespace {
 
-constexpr std::int32_t kDiOk = 1, kDiError = 2;
+// Results: success, drive error (the error is read with RequestError), and IOS's own refusal of
+// an argument (a buffer too small).
+constexpr std::int32_t kDiOk = 1, kDiError = 2, kDiSecurityError = 0x20;
 
 class Drive final : public Handle {
 public:
@@ -33,11 +34,14 @@ public:
         case 0x8D: {   // UnencryptedRead, of the disc
             const std::uint32_t length = load32(in + 4);
             const std::uint64_t offset = std::uint64_t(load32(in + 8)) << 2;
-            if (length > out_size) return done(kDiError);
-            buffer_.resize(length);
-            const bool ok = command == 0x71 ? partition_read(offset, buffer_.data(), length)
-                                            : disc_read(offset, buffer_.data(), length);
-            if (!ok || !write_guest(out, buffer_.data(), length)) {
+            std::uint8_t* p = length <= out_size ? bytes(out, length) : nullptr;
+            if (!p) {
+                log("IOS: /dev/di read of %x bytes into %08x+%x refused\n", length, out, out_size);
+                return done(kDiSecurityError);
+            }
+            host().before_write(out, length);
+            const bool ok = command == 0x71 ? partition_read(offset, p, length) : disc_read(offset, p, length);
+            if (!ok) {
                 log("IOS: /dev/di read %llx+%x into %08x failed\n", (unsigned long long)offset, length, out);
                 error_ = kBlockOutOfRange;
                 return done(kDiError);
@@ -65,7 +69,7 @@ public:
         case 0x88:     // GetCoverStatus: disc in, cover closed
             if (out_size >= 4) put32({out, out_size}, 2);
             return done(kDiOk);
-        case 0x7E:     // ResetNotify? (unused)
+        case 0x7E:     // NotifyReset
         case 0x86:     // ClearCoverInterrupt
         case 0x8A:     // Reset
         case 0x8C:     // ClosePartition
@@ -76,15 +80,23 @@ public:
             return done(kDiOk);
         default:
             log("IOS: /dev/di command %02x unknown\n", command);
-            return done(kDiOk);
+            error_ = kInvalidCommand;
+            return done(kDiError);
         }
     }
     Result ioctlv(const Request& r) override {
         const std::uint32_t command = r.in.empty() ? 0 : load32(r.in[0].address) >> 24;
         if (command == 0x8B) {   // OpenPartition: the DATA partition is the only one served
+            const std::uint64_t partition = std::uint64_t(load32(r.in[0].address + 4)) << 2;
             const std::vector<std::uint8_t>& tmd = title().tmd;
-            if (!r.io.empty() && r.io[0].size >= tmd.size())
-                write_guest(r.io[0].address, tmd.data(), static_cast<std::uint32_t>(tmd.size()));
+            if (partition != title().partition) {
+                log("IOS: /dev/di: partition at %llx not served\n", static_cast<unsigned long long>(partition));
+                error_ = kBlockOutOfRange;
+                return done(kDiError);
+            }
+            if (r.in[0].size < 0x20 || r.io.empty() || r.io[0].size < tmd.size() ||
+                !write_guest(r.io[0].address, tmd.data(), static_cast<std::uint32_t>(tmd.size())))
+                return done(kDiSecurityError);
             if (r.io.size() > 1) put32(r.io[1], 0);
             return done(kDiOk, 1000000);
         }
@@ -105,7 +117,6 @@ private:
         head_ = offset + size;
         return std::max<std::uint64_t>(ns, 50000);
     }
-    std::vector<std::uint8_t> buffer_;
     std::uint64_t head_ = 0;
 };
 

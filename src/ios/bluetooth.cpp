@@ -24,6 +24,7 @@ constexpr std::uint16_t kAclMtu = 339, kAclPackets = 10;
 constexpr char kRemoteName[] = "Nintendo RVL-CNT-01";
 constexpr std::uint16_t kPsmSdp = 0x0001, kPsmControl = 0x0011, kPsmInterrupt = 0x0013;
 constexpr std::uint64_t kReportNs = 5000000;   // 200 reports per second
+constexpr std::size_t kMaxQueued = 256;         // packets nobody read yet; the oldest go first
 
 void le16(Bytes& b, std::uint16_t v) { b.push_back(v & 0xFF); b.push_back(v >> 8); }
 std::uint16_t get_le16(const std::uint8_t* p) { return p[0] | (p[1] << 8); }
@@ -73,8 +74,10 @@ public:
     }
 
     void close() {
-        event_reads_.clear();
-        acl_reads_.clear();
+        for (auto* reads : {&event_reads_, &acl_reads_}) {
+            for (const Request& r : *reads) complete(r, kEInval);
+            reads->clear();
+        }
     }
 
 private:
@@ -85,6 +88,7 @@ private:
     std::uint16_t next_cid_ = 0x0040;
     std::uint8_t next_ident_ = 1;
     bool reporting_ = false;
+    std::uint32_t dropped_ = 0;
     std::uint32_t report_run_ = 0;   // a tick from an earlier run stops
 
     // Remote state.
@@ -126,13 +130,20 @@ private:
         deliver(events_, event_reads_);
         deliver(acl_, acl_reads_);
     }
+    void enqueue(std::deque<Bytes>& queue, Bytes b) {
+        if (queue.size() == kMaxQueued) {
+            if (!dropped_++) log("IOS: bluetooth: nobody reads; dropping the oldest packets\n");
+            queue.pop_front();
+        }
+        queue.push_back(std::move(b));
+        pump();
+    }
 
     void event(std::uint8_t code, const Bytes& params) {
         if (config().trace_bluetooth) log("BT: event %02x\n", code);
         Bytes b = {code, static_cast<std::uint8_t>(params.size())};
         b.insert(b.end(), params.begin(), params.end());
-        events_.push_back(std::move(b));
-        pump();
+        enqueue(events_, std::move(b));
     }
     void command_complete(std::uint16_t opcode, Bytes ret) {
         Bytes p = {1};
@@ -324,10 +335,22 @@ private:
             command_status(opcode);
             schedule_in(1000000000, [this] { event(0x01, {0}); });
             break;
-        default:
-            if ((opcode >> 10) != 0x3F && opcode != 0x0C03 && (opcode >> 10) != 0x03 && (opcode >> 10) != 0x02)
-                log("IOS: bluetooth HCI command %04x answered with success\n", opcode);
+        case 0x0C03:   // Reset
+        case 0x0C0A:   // Write_PIN_Type
+        case 0x0C13:   // Write_Local_Name
+        case 0x0C18:   // Write_Page_Timeout
+        case 0x0C24:   // Write_Class_Of_Device
+        case 0x0C33:   // Host_Buffer_Size
+        case 0x0C43:   // Write_Inquiry_Scan_Type
+        case 0x0C45:   // Write_Inquiry_Mode
+        case 0x0C47:   // Write_Page_Scan_Type
+        case 0xFC4C:   // Broadcom vendor commands the Wii's stack sends at start-up
+        case 0xFC4F:
             command_complete(opcode, {0});
+            break;
+        default:
+            log("IOS: bluetooth HCI command %04x unknown\n", opcode);
+            command_complete(opcode, {0x01});   // Unknown HCI Command
             break;
         }
     }
@@ -400,8 +423,7 @@ private:
         le16(b, static_cast<std::uint16_t>(payload.size()));
         le16(b, cid);
         b.insert(b.end(), payload.begin(), payload.end());
-        acl_.push_back(std::move(b));
-        pump();
+        enqueue(acl_, std::move(b));
     }
     void send_signal(std::uint8_t code, std::uint8_t ident, const Bytes& data) {
         Bytes s = {code, ident};
@@ -444,6 +466,15 @@ private:
         }
     }
 
+    // The fixed part of each request and response read below.
+    static std::uint16_t signal_size(std::uint8_t code) {
+        switch (code) {
+        case 0x02: case 0x06: return 4;
+        case 0x03: case 0x05: return 6;
+        case 0x04: return 2;
+        default: return 0;
+        }
+    }
     void signal(const std::uint8_t* p, std::uint32_t n) {
         while (n >= 4) {
             const std::uint8_t code = p[0], ident = p[1];
@@ -451,6 +482,14 @@ private:
             const std::uint16_t length = get_le16(p + 2);
             const std::uint8_t* d = p + 4;
             if (length > n - 4) break;
+            if (length < signal_size(code)) {
+                Bytes r;
+                le16(r, 0);   // command not understood
+                send_signal(0x01, ident, r);
+                p += 4 + length;
+                n -= 4 + length;
+                continue;
+            }
             switch (code) {
             case 0x02: {   // Connection Request
                 const std::uint16_t psm = get_le16(d), source = get_le16(d + 2);

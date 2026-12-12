@@ -28,8 +28,10 @@ constexpr std::uint64_t kFileNs = 50000;   // NAND latency per request, roughly
 std::string root;
 std::string title_hi, title_lo;   // the running title's ID as its NAND folders name it
 
-// NAND path to host path; empty for a path IOS would reject.
-std::string host_path(const std::string& nand) {
+// NAND path to host path; empty for a path IOS would reject. A path that changes the tree
+// (create, delete, rename) must name something inside the folder it maps to, so "/",
+// "/shared2" and "/tmp" never reach the NAND folder itself; the title's data folder may.
+std::string host_path(const std::string& nand, bool changes = false) {
     if (nand.empty() || nand[0] != '/' || nand.size() > 64) return {};
     std::vector<std::string> parts;
     std::size_t at = 1;
@@ -53,7 +55,14 @@ std::string host_path(const std::string& nand) {
         first = 1;
     }
     for (std::size_t i = first; i < parts.size(); ++i) out += "/" + starlet::disc::host_name(parts[i]);
+    if (changes && first == parts.size() && first != 4) return {};
     return out;
+}
+
+// A NAND path argument; empty when it is unreadable or longer than IOS allows.
+std::string nand_at(std::uint32_t at) {
+    std::string s;
+    return string_at(at, 64, s) ? s : std::string();
 }
 
 // host_name's %XX escapes back to bytes, for directory listings.
@@ -98,10 +107,11 @@ public:
     }
     Result read(const Request& r) override {
         if (!(mode_ & 1)) return done(kFsEAccess);
-        std::vector<std::uint8_t> buffer(r.arg[1]);
-        const ssize_t n = pread(fd_, buffer.data(), buffer.size(), position_);
+        std::uint8_t* p = bytes(r.arg[0], r.arg[1]);
+        if (!p) return done(kFsEInval);
+        host().before_write(r.arg[0], r.arg[1]);
+        const ssize_t n = pread(fd_, p, r.arg[1], position_);
         if (n < 0) return done(fs_error());
-        if (!write_guest(r.arg[0], buffer.data(), static_cast<std::uint32_t>(n))) return done(kFsEInval);
         position_ += static_cast<std::uint32_t>(n);
         return done(static_cast<std::int32_t>(n), kFileNs);
     }
@@ -152,7 +162,7 @@ Attr read_attr(std::uint32_t at) {
     const std::uint8_t* p = bytes(at, 0x4A);
     if (!p) return a;
     a.group = static_cast<std::uint16_t>(p[4] << 8 | p[5]);
-    a.path = string_at(at + 6, 64);
+    a.path = nand_at(at + 6);
     a.owner_perm = p[0x46];
     a.group_perm = p[0x47];
     a.other_perm = p[0x48];
@@ -190,13 +200,13 @@ public:
             return done(kOk);
         }
         case 0x03: {   // CreateDirectory
-            const std::string path = host_path(read_attr(in).path);
+            const std::string path = host_path(read_attr(in).path, true);
             if (path.empty()) return done(kFsEInval);
             return done(mkdir(path.c_str(), 0755) == 0 ? kOk : fs_error(), kFileNs);
         }
         case 0x05: return done(kOk);   // SetAttr
         case 0x06: {   // GetAttr
-            const std::string nand = string_at(in, 64), path = host_path(nand);
+            const std::string nand = nand_at(in), path = host_path(nand);
             struct stat st {};
             if (path.empty()) return done(kFsEInval);
             if (stat(path.c_str(), &st) != 0) return done(kFsENoent);
@@ -211,7 +221,7 @@ public:
             return done(kOk);
         }
         case 0x07: {   // Delete
-            const std::string path = host_path(string_at(in, 64));
+            const std::string path = host_path(nand_at(in), true);
             if (path.empty()) return done(kFsEInval);
             struct stat st {};
             if (stat(path.c_str(), &st) != 0) return done(kFsENoent, kFileNs);
@@ -219,12 +229,12 @@ public:
             return done(rc == 0 ? kOk : fs_error(), kFileNs);
         }
         case 0x08: {   // Rename
-            const std::string from = host_path(string_at(in, 64)), to = host_path(string_at(in + 64, 64));
+            const std::string from = host_path(nand_at(in), true), to = host_path(nand_at(in + 64), true);
             if (from.empty() || to.empty()) return done(kFsEInval);
             return done(std::rename(from.c_str(), to.c_str()) == 0 ? kOk : fs_error(), kFileNs);
         }
         case 0x09: {   // CreateFile
-            const std::string path = host_path(read_attr(in).path);
+            const std::string path = host_path(read_attr(in).path, true);
             if (path.empty()) return done(kFsEInval);
             const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
             if (fd < 0) return done(fs_error(), kFileNs);
@@ -242,7 +252,7 @@ public:
         switch (r.arg[0]) {
         case 0x04: {   // ReadDirectory: count, or up to in[1] names
             if (r.in.empty() || r.io.empty()) return done(kFsEInval);
-            const std::string path = host_path(string_at(r.in[0].address, 64));
+            const std::string path = host_path(nand_at(r.in[0].address));
             if (path.empty()) return done(kFsEInval);
             DIR* d = opendir(path.c_str());
             if (!d) return done(errno == ENOTDIR ? kFsEInval : kFsENoent);
@@ -265,7 +275,7 @@ public:
         }
         case 0x0C: {   // GetUsage: clusters, inodes
             if (r.in.empty() || r.io.size() < 2) return done(kFsEInval);
-            const std::string path = host_path(string_at(r.in[0].address, 64));
+            const std::string path = host_path(nand_at(r.in[0].address));
             struct stat st {};
             if (path.empty()) return done(kFsEInval);
             if (stat(path.c_str(), &st) != 0) return done(kFsENoent);

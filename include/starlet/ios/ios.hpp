@@ -48,6 +48,7 @@ public:
 struct Title {
     std::uint64_t id = 0;
     std::uint16_t group = 0;
+    std::uint64_t partition = 0;   // the DATA partition's disc offset
     std::vector<std::uint8_t> ticket, tmd;
     // The IOS the title asks for (IOS53: 53).
     std::uint32_t ios() const;
