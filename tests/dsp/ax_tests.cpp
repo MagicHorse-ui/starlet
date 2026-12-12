@@ -144,12 +144,46 @@ void workload() {
     check(acks && got == expected && host.lines.empty(), "ax: the workload renders as before");
 }
 
+void wii_protocol() {
+    FakeHost host;
+    auto m = create_microcode(kAxWiiHash, host);
+    check(m && std::string(m->name()) == "AX (Wii), silent", "ax wii: the Wii AX hash selects the model");
+    m->start();
+    check(host.take() == Mails{{0xDCD10000u, true}}, "ax wii: boots with DCD10000");
+    m->mail(0xBABE0040u);
+    check(host.take().empty(), "ax wii: a list waits for its address");
+    m->mail(0x80001000u);
+    check(host.take() == Mails{{0xDCD10002u, true}}, "ax wii: a list answers DCD10002");
+    m->mail(0xCDD10000u);
+    check(host.take() == Mails{{0xDCD10001u, true}}, "ax wii: resume 0 answers DCD10001");
+    m->mail(0xBABE0040u);
+    m->mail(0x80001000u);
+    host.take();
+    m->mail(0xCDD10003u);
+    check(host.take().empty(), "ax wii: resume 3 waits for the next list");
+    m->mail(0xBABE0040u);
+    m->mail(0x80001000u);
+    check(host.take() == Mails{{0xDCD10002u, true}}, "ax wii: the next list is taken");
+    m->mail(0xCDD10001u);
+    m->mail(0xBABE0040u);
+    m->mail(0x80001000u);
+    check(host.take().empty() && host.lines.size() == 1, "ax wii: an unknown resume mail stalls it");
+    FakeHost other;
+    auto n = create_microcode(kAxWiiHash, other);
+    n->start();
+    other.take();
+    n->mail(0x12345678u);
+    n->mail(0xBABE0040u);
+    check(other.take().empty() && other.lines.size() == 1, "ax wii: a list must start with BABE");
+}
+
 } // namespace
 
 int main() {
     coefficients();
     protocol();
     workload();
+    wii_protocol();
     if (failures) return 1;
     std::printf("dsp ax: ok\n");
     return 0;
