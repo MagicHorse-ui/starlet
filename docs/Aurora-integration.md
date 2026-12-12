@@ -91,17 +91,28 @@ RmlUi renders on the main thread into a recording. The GL thread draws it over t
 same render pass, before sbc-port-overlay and the swap. RmlUi's `Context::Update()` runs every frame,
 as it does with WebGPU.
 
-| RmlUi feature | Under Starlet |
-|---|---|
-| Geometry, textures, fonts, transforms, scissor | Drawn |
-| Linear, radial and conic gradients, repeating or not | Drawn |
-| `box-shadow` | Drawn; a blurred shadow has a hard edge |
-| `opacity` and `brightness` filters | Applied to the colour of each draw, not to a flattened layer, so overlapping children show through each other |
-| Other filters: `blur`, `drop-shadow`, `backdrop-filter`, Aurora's `glass` | Ignored; the element is drawn without the effect |
-| Clip masks (`border-radius` with `overflow: hidden`, `clip-path`) | Rectangular clipping only |
-| `mask-image` | Ignored |
-| Other shaders | Not drawn; the log names the shader |
-| Blend modes | Normal blending only |
+Layers, filters and clip masks follow RmlUi's GL3 renderer. A layer renders into an offscreen target
+the size of the UI viewport (RGBA8, plus one shared 8-bit stencil buffer when a clip mask needs it),
+and the targets are freed after the UI is hidden or about 600 frames without layers. A layer whose
+filters only scale its colours (`brightness`, or `opacity` over a single draw) is folded into its
+parent instead. Layers that read nothing from the window, such as `box-shadow` and filtered
+elements, render before the window's render pass; `backdrop-filter` reads the window mid-pass.
+`AURORA_STARLET_UI_EFFECTS=0` turns effects off: no offscreen layers and no window stencil.
+On Mali-G31 (libmali r20p0) at 640x480, a settings window with box-shadows took about 0.5 ms more
+per frame with effects on than off, and five targets (6.3 MB) at its peak.
+
+| RmlUi feature | Effects on (default) | `AURORA_STARLET_UI_EFFECTS=0` |
+|---|---|---|
+| Geometry, textures, fonts, transforms, scissor | Drawn | Drawn |
+| Linear, radial and conic gradients, repeating or not | Drawn | Drawn |
+| `box-shadow` | Drawn, blurred | Drawn; a blurred shadow has a hard edge |
+| `opacity` and `brightness` filters | Applied to the flattened layer | Applied to the colour of each draw, so overlapping children show through each other |
+| `blur`, `drop-shadow`, `contrast`, `invert`, `grayscale`, `sepia`, `hue-rotate`, `saturate` | Drawn | Ignored |
+| `backdrop-filter` | Drawn | Ignored |
+| Clip masks (`border-radius` with `overflow: hidden`, `clip-path`) | Stencil; rectangles if the window has no stencil buffer | Rectangular clipping only |
+| `mask-image` | Drawn | Ignored |
+| Aurora's `glass` filter, other shaders | Not drawn; the log names them | Not drawn |
+| Blend modes | Normal blending, and replace for RmlUi's own layer copies | Normal blending only |
 
 ## Build: GLES fork
 

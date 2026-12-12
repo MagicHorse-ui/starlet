@@ -648,7 +648,8 @@ void set_gl_attributes() {
   SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
   SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
   SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
-  SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
+  // RmlUi clip masks drawn straight into the window use its stencil.
+  SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, rmlui::effects() ? 8 : 0);
 }
 
 bool initialize() {

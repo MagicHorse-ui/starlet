@@ -38,6 +38,7 @@ Without `AURORA_STARLET_DIR` the hooks compile to nothing. With it, `AURORA_REND
 - presents each frame letterboxed 4:3 from the bridge's GL thread with `SDL_GL_SwapWindow`.
 
 `AURORA_STARLET_VSYNC=1` sets swap interval 1; the default is 0.
+`AURORA_STARLET_UI_EFFECTS=0` draws RmlUi without offscreen layers, filters or clip masks.
 
 The game needs `aurora_starlet_note_write` in its `DC*Range` functions (see the guide), except on
 `3227d76`, whose patch reports them in Aurora.

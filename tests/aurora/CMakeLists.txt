@@ -15,3 +15,9 @@ target_include_directories(starlet_aurora_direct_limits_tests PRIVATE
                            "${PROJECT_SOURCE_DIR}/integrations/aurora/starlet_backend")
 target_link_libraries(starlet_aurora_direct_limits_tests PRIVATE starlet_gx)
 add_test(NAME starlet_aurora_direct_limits COMMAND starlet_aurora_direct_limits_tests)
+
+add_executable(starlet_aurora_ui_blur_tests ui_blur_tests.cpp)
+target_compile_features(starlet_aurora_ui_blur_tests PRIVATE cxx_std_17)
+target_include_directories(starlet_aurora_ui_blur_tests PRIVATE
+                           "${PROJECT_SOURCE_DIR}/integrations/aurora/starlet_backend")
+add_test(NAME starlet_aurora_ui_blur COMMAND starlet_aurora_ui_blur_tests)
