@@ -23,10 +23,12 @@ struct Vec2 {
   float x = 0.f, y = 0.f;
 };
 
+// Corners (left, top) and (right, bottom), the second exclusive.
 struct Rect {
   int left = 0, top = 0, right = 0, bottom = 0;
   int width() const { return right - left; }
   int height() const { return bottom - top; }
+  bool empty() const { return right <= left || bottom <= top; }
 };
 
 enum class ClipOperation : std::uint8_t { Set, SetInverse, Intersect };
@@ -44,10 +46,8 @@ int clip_depth(const ClipMask& mask);
 
 enum class FilterKind : std::uint8_t { Opacity, Blur, DropShadow, ColorMatrix, Mask };
 
-// A layer saved as a mask image. The GL thread fills in the offscreen target holding it.
-struct MaskImage {
-  int target = -1;
-};
+// A layer saved as a mask image; filters refer to it by identity.
+struct MaskImage {};
 
 struct Filter {
   FilterKind kind = FilterKind::Opacity;
@@ -79,7 +79,6 @@ struct Composite {
   std::shared_ptr<const std::vector<Filter>> filters;
   std::optional<Rect> scissor;
   std::shared_ptr<const ClipMask> clip;
-  int held = -1; // GL thread: the target a hoisted composite into the window left for the window's pass
 };
 
 struct SaveTexture {
@@ -104,26 +103,32 @@ struct SavedLayer {
   std::vector<Draw> draws;
 };
 
+// The layers that save textures in a frame that was never presented, with that frame's viewport.
+struct Prelude {
+  int width = 0, height = 0;
+  std::vector<Command> commands;
+};
+
 struct Frame {
   int x = 0, y = 0, width = 0, height = 0;
   std::vector<Command> commands;
-  // Hoisted layers saved as textures by frames that were never presented.
-  std::vector<Command> prelude;
+  std::vector<Prelude> prelude;
   std::vector<SavedLayer> saved_layers;
+  bool layered = false; // commands push layers
   bool hoisted = false;
   std::vector<std::shared_ptr<Geometry>> dead_geometry;
   std::vector<std::shared_ptr<Texture>> dead_textures;
 };
 
-// Main thread. With effects on, layers are recorded as in RmlUi's GL3 renderer, except that a
-// layer whose composite only scales its draws' colours is folded into its parent, and layers that
-// read nothing from the window are hoisted before the window's pass. With effects off, layers are
-// not recorded: compositing one with opacity or brightness scales its draws' colours, a layer saved
-// as a texture moves its draws into it, and clip masks and mask images are ignored.
+// The frame as effects off would have recorded it. For a frame recorded with effects on, when
+// layers cannot be composited.
+void flatten(Frame& frame);
+
+// Main thread.
 class Recording {
 public:
-  // Hoisted layers that composite into the window each keep an offscreen target until the window's
-  // pass; past this many, layers render in the window's pass instead.
+  // Offscreen targets kept past their layer's pop in one frame: by hoisted layers that composite
+  // into the window, and by mask images.
   static constexpr int kMaxHeldTargets = 2;
 
   explicit Recording(bool effects) : effects_(effects) {}
@@ -171,7 +176,8 @@ private:
   std::shared_ptr<Frame> frame_, pending_;
   std::size_t last_commands_ = 0;
   int depth_ = 0;
-  int held_ = 0;                    // window composites of hoisted layers this frame
+  int held_ = 0;                    // targets held this frame, at most kMaxHeldTargets
+  std::vector<std::size_t> saves_;  // SaveTexture commands this frame
   std::vector<std::size_t> starts_; // command index where each live layer starts: its Push, if it has one
   std::vector<bool> folded_;        // the layer has no Push and its draws go to its parent
   Rect scissor_;

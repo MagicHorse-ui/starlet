@@ -1,4 +1,4 @@
-From d2b05d74e60afb4556856539b04133a0912acdf5 Mon Sep 17 00:00:00 2001
+From f443a8b65b4e2bda809db6ddb2bf4c89e922a94f Mon Sep 17 00:00:00 2001
 From: Producdevity <y.gherbi.dev@gmail.com>
 Date: Tue, 17 Nov 2026 14:52:49 +0100
 Subject: [PATCH 1/7] Add an AURORA_RENDERER=starlet path without Dawn
@@ -25,8 +25,8 @@ context and input but does not draw.
  lib/imgui.cpp                                | 20 ++++++-
  lib/imgui.hpp                                |  3 +
  lib/starlet_stub/starlet_backend/backend.hpp | 16 ++++++
- lib/window.cpp                               | 36 +++++++++++-
- 11 files changed, 200 insertions(+), 20 deletions(-)
+ lib/window.cpp                               | 37 +++++++++++-
+ 11 files changed, 201 insertions(+), 20 deletions(-)
  create mode 100644 lib/starlet_stub/starlet_backend/backend.hpp
 
 diff --git a/cmake/aurora_gx.cmake b/cmake/aurora_gx.cmake
@@ -437,7 +437,7 @@ index a11a7f8..bcc091f 100644
  void process_event(const SDL_Event& event) noexcept;
 diff --git a/lib/starlet_stub/starlet_backend/backend.hpp b/lib/starlet_stub/starlet_backend/backend.hpp
 new file mode 100644
-index 0000000..e7ffa84
+index 0000000..227e0e5
 --- /dev/null
 +++ b/lib/starlet_stub/starlet_backend/backend.hpp
 @@ -0,0 +1,16 @@
@@ -451,14 +451,14 @@ index 0000000..e7ffa84
 +constexpr bool enabled() noexcept { return false; }
 +inline void process(const std::uint8_t*, std::size_t) {}
 +inline void end_frame() {}
-+inline void set_gl_attributes() {}
++inline bool set_gl_attributes() { return false; }
 +inline bool initialize() { return false; }
 +inline void shutdown() {}
 +inline const void* texture_data(const void* data, std::size_t) { return data; }
 +inline void note_display_list(const void*, std::size_t) {}
 +} // namespace aurora::starlet_backend
 diff --git a/lib/window.cpp b/lib/window.cpp
-index 2a4aadf..6baebd4 100644
+index 2a4aadf..e02d948 100644
 --- a/lib/window.cpp
 +++ b/lib/window.cpp
 @@ -6,6 +6,9 @@
@@ -471,16 +471,17 @@ index 2a4aadf..6baebd4 100644
  
  #include <aurora/aurora.h>
  #include <aurora/event.h>
-@@ -332,6 +335,29 @@ bool create_window(AuroraBackend backend) {
+@@ -332,6 +335,30 @@ bool create_window(AuroraBackend backend) {
      width = 1280;
      height = 960;
    }
 +#ifdef AURORA_ENABLE_GX
 +  const bool starlet = starlet_backend::enabled();
++  bool stencil = false;
 +  if (starlet) {
 +    // SDL cannot add OpenGL to a window later, so the flag and the context attributes come first.
 +    flags |= SDL_WINDOW_OPENGL;
-+    starlet_backend::set_gl_attributes();
++    stencil = starlet_backend::set_gl_attributes();
 +    // The sdl3shim "sdl2" driver wraps a firmware SDL2 that has no compositor: the window must be
 +    // the panel's size, without high-DPI scaling.
 +    const char* videoDriver = SDL_GetCurrentVideoDriver();
@@ -496,12 +497,12 @@ index 2a4aadf..6baebd4 100644
 +    }
 +  }
 +#else
-+  constexpr bool starlet = false;
++  constexpr bool starlet = false, stencil = false;
 +#endif
    if (width < 640) {
      width = 640;
    }
-@@ -359,9 +385,17 @@ bool create_window(AuroraBackend backend) {
+@@ -359,9 +386,17 @@ bool create_window(AuroraBackend backend) {
        SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, SDL_GetError());
    TRY(SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, flags), "Failed to set {}: {}",
        SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, SDL_GetError());
@@ -511,7 +512,7 @@ index 2a4aadf..6baebd4 100644
 +                             backend != BACKEND_NULL && !starlet),
        "Failed to set {}: {}", SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN, SDL_GetError());
    g_window = SDL_CreateWindowWithProperties(props);
-+  if (g_window == nullptr && starlet) {
++  if (g_window == nullptr && stencil) {
 +    // Without a stencil buffer the UI's clip masks fall back to rectangles.
 +    Log.warn("Could not create the window ({}); retrying without a stencil buffer", SDL_GetError());
 +    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
@@ -524,7 +525,7 @@ index 2a4aadf..6baebd4 100644
 2.56.0
 
 
-From e091a7bb4f9d93fa684e766ed14a39c799455998 Mon Sep 17 00:00:00 2001
+From 4212be3eacbd143bbad1610fc53ec0b03860f6ae Mon Sep 17 00:00:00 2001
 From: Producdevity <y.gherbi.dev@gmail.com>
 Date: Tue, 17 Nov 2026 21:24:53 +0100
 Subject: [PATCH 2/7] Offer SDL events to the Starlet overlay and build it when
@@ -567,7 +568,7 @@ index d67c2c2..f6c2038 100644
      set(AURORA_STARLET_BRIDGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/lib/starlet_stub")
  endif ()
 diff --git a/lib/starlet_stub/starlet_backend/backend.hpp b/lib/starlet_stub/starlet_backend/backend.hpp
-index e7ffa84..af0ff30 100644
+index 227e0e5..007afbf 100644
 --- a/lib/starlet_stub/starlet_backend/backend.hpp
 +++ b/lib/starlet_stub/starlet_backend/backend.hpp
 @@ -3,6 +3,8 @@
@@ -586,7 +587,7 @@ index e7ffa84..af0ff30 100644
 +inline bool overlay_event(const union SDL_Event&) { return false; }
  } // namespace aurora::starlet_backend
 diff --git a/lib/window.cpp b/lib/window.cpp
-index 6baebd4..c26aa6d 100644
+index e02d948..860b3e8 100644
 --- a/lib/window.cpp
 +++ b/lib/window.cpp
 @@ -181,6 +181,9 @@ void sync_paused() {
@@ -603,7 +604,7 @@ index 6baebd4..c26aa6d 100644
 2.56.0
 
 
-From 18a5cfebde56f2260fee46d67bfe4c10f498ed4a Mon Sep 17 00:00:00 2001
+From 5a9ebdaf9236bb6feabc2c6ab6d52ae334065a13 Mon Sep 17 00:00:00 2001
 From: Producdevity <y.gherbi.dev@gmail.com>
 Date: Fri, 27 Nov 2026 00:05:24 +0100
 Subject: [PATCH 3/7] Draw RmlUi through the Starlet bridge under
@@ -741,7 +742,7 @@ index 787bb2d..5c29db1 100644
  
  } // namespace aurora::rmlui
 diff --git a/lib/starlet_stub/starlet_backend/backend.hpp b/lib/starlet_stub/starlet_backend/backend.hpp
-index af0ff30..1cc235f 100644
+index 007afbf..b3bb3e6 100644
 --- a/lib/starlet_stub/starlet_backend/backend.hpp
 +++ b/lib/starlet_stub/starlet_backend/backend.hpp
 @@ -4,6 +4,10 @@
@@ -766,7 +767,7 @@ index af0ff30..1cc235f 100644
 2.56.0
 
 
-From cec48c47e56d57e40e6a41a6017ba93970391501 Mon Sep 17 00:00:00 2001
+From 3959f6fe4012c8b548fc1bb0734f483ef8dd91c2 Mon Sep 17 00:00:00 2001
 From: Producdevity <y.gherbi.dev@gmail.com>
 Date: Sat, 5 Dec 2026 01:12:53 +0100
 Subject: [PATCH 4/7] Report the console EFB model to game code
@@ -860,7 +861,7 @@ index eb5b137..2d1a815 100644
 2.56.0
 
 
-From a7c749fa6a69215fb44f6a5b694871a24ab1a137 Mon Sep 17 00:00:00 2001
+From b29df9d09f24f1e922e838c8c9987be3076e3e58 Mon Sep 17 00:00:00 2001
 From: Producdevity <y.gherbi.dev@gmail.com>
 Date: Mon, 7 Dec 2026 02:42:29 +0100
 Subject: [PATCH 5/7] Answer GXPeekZ from the Starlet bridge's depth readback
@@ -894,11 +895,11 @@ index 9f3f87d..1f8d013 100644
      } else {
        *z = 0;
 diff --git a/lib/starlet_stub/starlet_backend/backend.hpp b/lib/starlet_stub/starlet_backend/backend.hpp
-index 1cc235f..33e052a 100644
+index b3bb3e6..89ff05b 100644
 --- a/lib/starlet_stub/starlet_backend/backend.hpp
 +++ b/lib/starlet_stub/starlet_backend/backend.hpp
 @@ -17,6 +17,7 @@ inline void end_frame() {}
- inline void set_gl_attributes() {}
+ inline bool set_gl_attributes() { return false; }
  inline bool initialize() { return false; }
  inline void shutdown() {}
 +inline bool peek_depth(std::uint16_t, std::uint16_t, std::uint32_t&) { return false; }
@@ -909,7 +910,7 @@ index 1cc235f..33e052a 100644
 2.56.0
 
 
-From 3885b1e52be1374941687227fda9a91f593f562d Mon Sep 17 00:00:00 2001
+From e414c3c80af08a8e9936f7fc5781ef6e9a55d6be Mon Sep 17 00:00:00 2001
 From: Producdevity <y.gherbi.dev@gmail.com>
 Date: Mon, 7 Dec 2026 02:50:17 +0100
 Subject: [PATCH 6/7] Report DC cache writes to the Starlet bridge
@@ -969,7 +970,7 @@ index 7d8815c..f869f85 100644
 2.56.0
 
 
-From e762b9158e7e8cc75dbc3bb9a9b6cfe23be52d68 Mon Sep 17 00:00:00 2001
+From dbd52f9d0acbd28d5a9abe1a3fd9d49d9cd713a6 Mon Sep 17 00:00:00 2001
 From: Producdevity <y.gherbi.dev@gmail.com>
 Date: Thu, 10 Dec 2026 17:01:38 +0100
 Subject: [PATCH 7/7] Pass the frame buffer scale to the Starlet bridge
@@ -980,10 +981,10 @@ Subject: [PATCH 7/7] Pass the frame buffer scale to the Starlet bridge
  2 files changed, 2 insertions(+)
 
 diff --git a/lib/starlet_stub/starlet_backend/backend.hpp b/lib/starlet_stub/starlet_backend/backend.hpp
-index 33e052a..db29b74 100644
+index 89ff05b..15f438c 100644
 --- a/lib/starlet_stub/starlet_backend/backend.hpp
 +++ b/lib/starlet_stub/starlet_backend/backend.hpp
-@@ -18,6 +18,7 @@ inline void set_gl_attributes() {}
+@@ -18,6 +18,7 @@ inline bool set_gl_attributes() { return false; }
  inline bool initialize() { return false; }
  inline void shutdown() {}
  inline bool peek_depth(std::uint16_t, std::uint16_t, std::uint32_t&) { return false; }
@@ -992,10 +993,10 @@ index 33e052a..db29b74 100644
  inline void note_display_list(const void*, std::size_t) {}
  inline bool overlay_event(const union SDL_Event&) { return false; }
 diff --git a/lib/window.cpp b/lib/window.cpp
-index c26aa6d..58a62ba 100644
+index 860b3e8..b3010b0 100644
 --- a/lib/window.cpp
 +++ b/lib/window.cpp
-@@ -612,6 +612,7 @@ void set_frame_buffer_scale(float scale) {
+@@ -613,6 +613,7 @@ void set_frame_buffer_scale(float scale) {
      return;
    }
    g_frameBufferScale = scale;

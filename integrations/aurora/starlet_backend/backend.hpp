@@ -29,8 +29,8 @@ void end_frame();
 // and leaves Aurora's GL state shadow invalid. False when nothing was drawn yet.
 bool present(std::uint32_t target_framebuffer, std::uint32_t surface_width, std::uint32_t surface_height);
 // Upstream tree, main thread, before the window is created: the SDL_GL attributes of an OpenGL ES
-// 3.1 context. The window needs SDL_WINDOW_OPENGL as well.
-void set_gl_attributes();
+// 3.1 context. The window needs SDL_WINDOW_OPENGL as well. True when they ask for a stencil buffer.
+bool set_gl_attributes();
 // Upstream tree, main thread, after the window exists: creates the context, starts the GL thread.
 // False (and logged) when no context can be made.
 bool initialize();

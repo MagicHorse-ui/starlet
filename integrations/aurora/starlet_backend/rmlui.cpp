@@ -152,7 +152,7 @@ std::shared_ptr<Texture> load_png(const Rml::String& source) {
 // Main thread. RmlUi renders through this into a Recording the GL thread replays.
 class Recorder final : public Rml::RenderInterface {
 public:
-  explicit Recorder(bool effects) : recording_(effects) {}
+  explicit Recorder(bool effects) : recording_(effects), effects_(effects) {}
 
   void record(Rml::Context& context, int x, int y, int width, int height) {
     bool visible = false;
@@ -160,8 +160,8 @@ public:
       visible = context.GetDocument(i)->IsVisible();
     }
     visible = visible && width > 0 && height > 0;
-    // One empty frame after the UI hides lets the GL thread free its offscreen targets.
-    if (!visible && recording_.idle() && !shown_) {
+    // With effects on, one empty frame after the UI hides lets the GL thread free its offscreen targets.
+    if (!visible && recording_.idle() && (!effects_ || !shown_)) {
       return;
     }
     shown_ = visible;
@@ -293,7 +293,10 @@ public:
     bool valid = false;
     Filter filter = compile_filter(name, parameters, valid);
     if (!valid) {
-      Log.warn("RmlUi filter {} is not supported", name);
+      if (std::find(unsupported_.begin(), unsupported_.end(), name) == unsupported_.end()) {
+        unsupported_.push_back(name);
+        Log.warn("RmlUi filter {} is not supported", name);
+      }
       return {};
     }
     return reinterpret_cast<Rml::CompiledFilterHandle>(new Filter(std::move(filter)));
@@ -359,7 +362,9 @@ private:
   }
 
   Recording recording_;
+  const bool effects_;
   bool shown_ = false;
+  std::vector<Rml::String> unsupported_;
 };
 
 Recorder& recorder() {

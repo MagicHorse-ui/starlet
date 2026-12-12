@@ -222,14 +222,110 @@ void unpresented_frames_keep_saved_layers() {
     recording.publish();
     const auto frame = recording.take();
     check(frame->commands.empty(), "the new frame draws nothing");
-    check(frame->prelude.size() == 8, "the box-shadow layer is carried over");
-    check(std::holds_alternative<Push>(frame->prelude.front().op) && std::holds_alternative<Pop>(frame->prelude.back().op),
+    check(frame->prelude.size() == 1, "one unpresented frame");
+    const auto& prelude = frame->prelude[0];
+    check(prelude.width == 640 && prelude.height == 480, "with its own viewport");
+    check(prelude.commands.size() == 8, "the box-shadow layer is carried over");
+    check(std::holds_alternative<Push>(prelude.commands.front().op) &&
+              std::holds_alternative<Pop>(prelude.commands.back().op),
           "from its push to its pop");
-    for (const auto& command : frame->prelude) {
+    for (const auto& command : prelude.commands) {
         const auto* composite = std::get_if<Composite>(&command.op);
         check(composite == nullptr || composite->destination != 0, "nothing composites into the window");
     }
     check(recording.idle(), "the frame was taken");
+}
+
+// A layer saved as a texture that copies the window first, so it renders in the window's pass.
+std::shared_ptr<Texture> save_backdrop(Recording& r) {
+    r.enable_scissor(true);
+    r.set_scissor({0, 0, 50, 50});
+    const int layer = r.push_layer();
+    r.composite(0, layer, true, {});
+    draw(r);
+    auto texture = std::make_shared<Texture>();
+    r.save_texture(texture);
+    r.pop_layer();
+    r.enable_scissor(false);
+    return texture;
+}
+
+void unpresented_frames_keep_layers_saved_in_the_window_pass() {
+    Recording recording(true);
+    recording.begin(0, 0, 320, 240);
+    save_backdrop(recording);
+    recording.publish();
+    recording.begin(0, 0, 640, 480);
+    recording.publish();
+    const auto frame = recording.take();
+    check(frame->prelude.size() == 1 && frame->prelude[0].width == 320, "the layer keeps its frame's viewport");
+    bool saved = false;
+    for (const auto& command : frame->prelude[0].commands) {
+        saved = saved || std::holds_alternative<SaveTexture>(command.op);
+    }
+    check(saved, "a layer that is not hoisted still saves its texture");
+}
+
+void layers_reading_unsaved_textures_are_not_hoisted() {
+    Recording recording(true);
+    const auto frame = record(recording, [](Recording& r) {
+        auto texture = save_backdrop(r);
+        const int layer = r.push_layer();
+        r.draw(std::make_shared<Geometry>(), {}, std::move(texture), nullptr);
+        draw(r);
+        r.composite(layer, 0, false, {blur()});
+        r.pop_layer();
+    });
+    check(!frame->hoisted, "the texture is saved in the window's pass, after the hoisted layers");
+}
+
+void mask_images_count_as_held_targets() {
+    Recording recording(true);
+    const auto frame = record(recording, [](Recording& r) {
+        for (int i = 0; i < Recording::kMaxHeldTargets; ++i) {
+            r.push_layer();
+            draw(r);
+            check(r.save_mask() != nullptr, "masks up to the cap are saved");
+            r.pop_layer();
+        }
+        r.push_layer();
+        check(r.save_mask() == nullptr, "past the cap a mask is not saved");
+        r.pop_layer();
+        const int layer = r.push_layer();
+        draw(r);
+        draw(r);
+        r.composite(layer, 0, false, {blur()});
+        r.pop_layer();
+    });
+    check(!frame->commands.back().hoisted, "nor is a layer that would hold a target");
+}
+
+// Layers flattened after recording draw as effects off records them.
+void flatten_matches_effects_off() {
+    const auto body = [](Recording& r) {
+        draw(r);
+        box_shadow(r);
+        const int layer = r.push_layer();
+        draw(r);
+        draw(r);
+        r.composite(layer, 0, false, {opacity(.5f), blur()});
+        r.pop_layer();
+        r.composite(0, 0, false, {brightness(.5f)});
+    };
+    Recording on(true);
+    const auto flat = record(on, body);
+    check(flat->layered, "effects on records layers");
+    flatten(*flat);
+    Recording off(false);
+    const auto expected = record(off, body);
+    check(!flat->layered && !flat->hoisted && flat->prelude.empty(), "no layers are left");
+    check(flat->commands.size() == expected->commands.size(), "the same draws reach the window");
+    for (std::size_t i = 0; i < flat->commands.size(); ++i) {
+        check(flat->commands[i].layer == 0 && !draw_at(*flat, i).clip, "unclipped, in the window");
+        check(draw_at(*flat, i).tint == draw_at(*expected, i).tint, "with the same colours");
+    }
+    check(flat->saved_layers.size() == 1 && flat->saved_layers[0].draws.size() == expected->saved_layers[0].draws.size(),
+          "the box-shadow draws into its texture");
 }
 
 void clip_depth_counts_intersections() {
@@ -329,6 +425,10 @@ int main() {
         mask_saved_outside_the_layer_does_not_hoist();
         held_targets_are_capped();
         unpresented_frames_keep_saved_layers();
+        unpresented_frames_keep_layers_saved_in_the_window_pass();
+        layers_reading_unsaved_textures_are_not_hoisted();
+        mask_images_count_as_held_targets();
+        flatten_matches_effects_off();
         clip_depth_counts_intersections();
         effects_off_tints_from_the_source_layer();
         effects_off_saves_textures_from_draws();

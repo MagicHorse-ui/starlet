@@ -23,10 +23,10 @@ void scale(Draw& draw, const std::array<float, 4>& tint) {
   for (int c = 0; c < 4; ++c) draw.tint[c] *= tint[c];
 }
 
-// Hoisted layers that save a texture, without their composites into the window.
+// The outermost layers that save a texture. RmlUi keeps the texture, so it must still render.
 void keep_saved_layers(const std::vector<Command>& commands, std::vector<Command>& out) {
   for (std::size_t i = 0; i < commands.size(); ++i) {
-    if (!commands[i].hoisted || !std::holds_alternative<Push>(commands[i].op)) continue;
+    if (!std::holds_alternative<Push>(commands[i].op)) continue;
     const int layer = commands[i].layer;
     std::size_t end = i;
     bool saves = false;
@@ -41,7 +41,47 @@ void keep_saved_layers(const std::vector<Command>& commands, std::vector<Command
     i = end;
   }
 }
+// Draws at layer 0, coloured by the composites' opacity and brightness; layers saved as textures
+// move into saved.
+std::vector<Command> flat(std::vector<Command>& commands, std::vector<SavedLayer>& saved) {
+  std::vector<Command> out;
+  std::vector<std::size_t> starts{0};
+  const auto start_of = [&](int layer) {
+    return layer > 0 && layer < static_cast<int>(starts.size()) ? starts[layer] : 0;
+  };
+  for (auto& command : commands) {
+    if (std::holds_alternative<Push>(command.op)) {
+      starts.resize(std::max(starts.size(), static_cast<std::size_t>(command.layer) + 1));
+      starts[command.layer] = out.size();
+    } else if (auto* draw = std::get_if<Draw>(&command.op)) {
+      draw->clip = nullptr;
+      out.push_back({0, false, std::move(*draw)});
+    } else if (const auto* composite = std::get_if<Composite>(&command.op)) {
+      const auto tint = composite->filters ? tint_of(*composite->filters) : kNoTint;
+      if (tint == kNoTint) continue;
+      for (std::size_t i = start_of(composite->source); i < out.size(); ++i) scale(std::get<Draw>(out[i].op), tint);
+    } else if (auto* save = std::get_if<SaveTexture>(&command.op)) {
+      SavedLayer layer{std::move(save->texture), save->region, {}};
+      const auto start = out.begin() + static_cast<std::ptrdiff_t>(start_of(command.layer));
+      for (auto it = start; it != out.end(); ++it) layer.draws.push_back(std::move(std::get<Draw>(it->op)));
+      out.erase(start, out.end());
+      saved.push_back(std::move(layer));
+    }
+  }
+  return out;
+}
 } // namespace
+
+void flatten(Frame& frame) {
+  std::vector<SavedLayer> saved;
+  for (auto& prelude : frame.prelude) flat(prelude.commands, saved);
+  frame.prelude.clear();
+  frame.commands = flat(frame.commands, saved);
+  frame.saved_layers.insert(frame.saved_layers.end(), std::make_move_iterator(saved.begin()),
+                            std::make_move_iterator(saved.end()));
+  frame.layered = false;
+  frame.hoisted = false;
+}
 
 int clip_depth(const ClipMask& mask) {
   int depth = 1;
@@ -58,6 +98,7 @@ void Recording::begin(int x, int y, int width, int height) {
   frame_->height = height;
   depth_ = 0;
   held_ = 0;
+  saves_.clear();
   starts_.assign(1, 0);
   folded_.assign(1, true);
   scissored_ = false;
@@ -76,7 +117,9 @@ void Recording::publish() {
   if (pending_) {
     // The earlier frame was never presented; its saved layers and releases still have to reach the GL thread.
     frame.prelude = std::move(pending_->prelude);
-    keep_saved_layers(pending_->commands, frame.prelude);
+    Prelude kept{pending_->width, pending_->height, {}};
+    keep_saved_layers(pending_->commands, kept.commands);
+    if (!kept.commands.empty()) frame.prelude.push_back(std::move(kept));
     frame.saved_layers.insert(frame.saved_layers.begin(), std::make_move_iterator(pending_->saved_layers.begin()),
                               std::make_move_iterator(pending_->saved_layers.end()));
     frame.dead_geometry.insert(frame.dead_geometry.end(), pending_->dead_geometry.begin(), pending_->dead_geometry.end());
@@ -122,6 +165,7 @@ int Recording::push_layer() {
   folded_[depth_] = !effects_;
   if (effects_) {
     frame_->commands.push_back({depth_, false, Push{}});
+    frame_->layered = true;
   }
   return depth_;
 }
@@ -180,13 +224,15 @@ void Recording::save_texture(std::shared_ptr<Texture> texture) {
     frame_->saved_layers.push_back(std::move(layer));
     return;
   }
+  saves_.push_back(commands.size());
   commands.push_back({depth_, false, SaveTexture{std::move(texture), scissor_}});
 }
 
 std::shared_ptr<MaskImage> Recording::save_mask() {
-  if (!effects_ || !frame_ || depth_ == 0) {
+  if (!effects_ || !frame_ || depth_ == 0 || held_ >= kMaxHeldTargets) {
     return nullptr;
   }
+  ++held_;
   auto mask = std::make_shared<MaskImage>();
   frame_->commands.push_back({depth_, false, SaveMask{mask}});
   return mask;
@@ -222,15 +268,23 @@ void Recording::fold(int layer, const std::array<float, 4>& tint) {
   }
 }
 
-// A layer that reads nothing from the window, and whose result goes only into the window or a
-// saved texture or mask, renders before the window's pass.
+// A layer that reads nothing from the window or from textures saved in the window's pass, and
+// whose result goes only into the window or a saved texture or mask, renders before the window's pass.
 void Recording::hoist(int layer) {
   auto& commands = frame_->commands;
   const std::size_t start = starts_[layer];
+  std::vector<const Texture*> unsaved;
+  for (const auto i : saves_) {
+    if (i < start && !commands[i].hoisted) unsaved.push_back(std::get<SaveTexture>(commands[i].op).texture.get());
+  }
   std::vector<const MaskImage*> masks;
   int held = 0;
   for (std::size_t i = start; i < commands.size(); ++i) {
     if (const auto* save = std::get_if<SaveMask>(&commands[i].op)) masks.push_back(save->mask.get());
+    if (const auto* draw = std::get_if<Draw>(&commands[i].op);
+        draw != nullptr && draw->texture && std::find(unsaved.begin(), unsaved.end(), draw->texture.get()) != unsaved.end()) {
+      return;
+    }
     const auto* composite = std::get_if<Composite>(&commands[i].op);
     if (composite == nullptr) continue;
     if (composite->source == 0 || (layer > 1 && composite->destination < layer)) return;

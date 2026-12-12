@@ -83,11 +83,12 @@ struct Gl {
   GLuint vertex_array = 0, white = 0, framebuffer = 0;
   Geometry quad;
   int window_stencil = -1; // stencil bits of the window's framebuffer, -1 until read
-  bool reported_no_stencil = false, target_stencil_failed = false;
+  bool reported_no_stencil = false, target_stencil_failed = false, reported_flat = false;
   int width = 0, height = 0;
   std::vector<Target> targets;
   std::vector<Use> uses;
-  std::vector<std::shared_ptr<MaskImage>> masks; // saved this frame; their targets are freed with the frame
+  std::vector<std::pair<const MaskImage*, int>> masks; // target of each mask image saved this frame
+  std::vector<int> held; // targets hoisted composites into the window leave for the window's pass, in order
   std::size_t peak = 0;
   GLuint stencil = 0;
   std::size_t stencil_bytes = 0;
@@ -164,7 +165,7 @@ const Program* program(ProgramId id) {
   Program& p = gl.programs[id];
   if (p.name == 0 && !p.failed && !link(p, kProgramSources[id])) {
     p.failed = true;
-    Log.error("RmlUi {} program is unavailable; what needs it is not drawn", kProgramSources[id].name);
+    Log.error("RmlUi {} program is unavailable", kProgramSources[id].name);
   }
   return p.failed ? nullptr : &p;
 }
@@ -332,6 +333,13 @@ void begin_state() {
   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 }
 
+void texture_parameters(GLenum min_filter) {
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
 void bind_texture(Texture* texture) {
   if (texture == nullptr) {
     glBindTexture(GL_TEXTURE_2D, gl.white);
@@ -343,10 +351,7 @@ void bind_texture(Texture* texture) {
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, texture->width, texture->height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
                  texture->pixels.data());
     if (texture->mipmaps) glGenerateMipmap(GL_TEXTURE_2D);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, texture->mipmaps ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    texture_parameters(texture->mipmaps ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
     texture->pixels = {};
     return;
   }
@@ -387,6 +392,8 @@ void destroy_targets() {
   gl.stencil_bytes = 0;
   gl.targets.clear();
   gl.uses.clear();
+  gl.masks.clear();
+  gl.held.clear();
   gl.layer_clip.reset();
   gl.peak = 0;
   gl.idle = 0;
@@ -408,10 +415,7 @@ int acquire() {
   glGenTextures(1, &target.texture);
   glBindTexture(GL_TEXTURE_2D, target.texture);
   glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, gl.width, gl.height);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  texture_parameters(GL_LINEAR);
   glGenFramebuffers(1, &target.framebuffer);
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.framebuffer);
   glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target.texture, 0);
@@ -433,10 +437,8 @@ void release_target(int target) {
   if (target >= 0 && gl.uses[target] == Use::Busy) gl.uses[target] = Use::Free;
 }
 
+// Binds the target's framebuffer.
 bool attach_stencil(Target& target) {
-  if (target.stencil || gl.target_stencil_failed) {
-    return target.stencil;
-  }
   if (gl.stencil == 0) {
     glGenRenderbuffers(1, &gl.stencil);
     glBindRenderbuffer(GL_RENDERBUFFER, gl.stencil);
@@ -474,33 +476,31 @@ public:
         projection_(Rml::ColumnMajorMatrix4f::ProjectOrtho(0.f, static_cast<float>(width), static_cast<float>(height),
                                                            0.f, -10000.f, 10000.f)) {}
 
-  void run(std::vector<Command>& commands, Phase phase) {
-    for (auto& c : commands) {
+  void run(const std::vector<Command>& commands, Phase phase) {
+    phase_ = phase;
+    for (const auto& c : commands) {
       if (phase == Phase::Prepare && !c.hoisted) continue;
       const auto* draw = std::get_if<Draw>(&c.op);
       if (draw == nullptr || draw->clip) state_.extend();
       if (phase == Phase::Window && c.hoisted) {
         const auto* composite = std::get_if<Composite>(&c.op);
-        if (composite != nullptr && composite->destination == 0 && composite->held >= 0) {
-          blit_in(composite->held, kWindow, *composite);
+        if (composite != nullptr && composite->destination == 0 && next_held_ < gl.held.size()) {
+          blit_in(gl.held[next_held_++], kWindow, *composite);
         }
         continue;
       }
-      std::visit([&](auto& op) { execute(c.layer, op, phase); }, c.op);
+      std::visit([&](const auto& op) { execute(c.layer, op); }, c.op);
     }
   }
 
   // Draws a layer saved with effects off straight into its texture.
   void render_saved(SavedLayer& layer) {
-    state_.extend();
+    if (effects()) state_.extend();
     Texture& texture = *layer.texture;
     glGenTextures(1, &texture.name);
     glBindTexture(GL_TEXTURE_2D, texture.name);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, texture.width, texture.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    texture_parameters(GL_LINEAR);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.framebuffer);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture.name, 0);
     glViewport(0, 0, texture.width, texture.height);
@@ -585,16 +585,16 @@ private:
     scissor_box(ox + r.left, oy + height_ - r.bottom, r.width(), r.height());
   }
 
-  // A region of a layer target, in its pixels.
-  void scissor_pixels(Rml::Rectanglei r) { scissor_box(r.Left(), r.Top(), r.Width(), r.Height()); }
+  // A region of a layer target, in its pixels with row 0 at the bottom.
+  void scissor_pixels(const Rect& r) { scissor_box(r.left, r.top, r.width(), r.height()); }
 
   // The scissor region of a composite in target pixels, the whole target when it has none.
-  Rml::Rectanglei pixels_of(const Composite& c) const {
-    const auto full = Rml::Rectanglei::FromSize({width_, height_});
-    if (!c.scissor) return full;
+  Rect pixels_of(const Composite& c) const {
+    if (!c.scissor) return {0, 0, width_, height_};
     const Rect& s = *c.scissor;
-    const auto r = Rml::Rectanglei::FromCorners({s.left, height_ - s.bottom}, {s.right, height_ - s.top});
-    return r.Valid() && r.Intersects(full) ? r.Intersect(full) : Rml::Rectanglei::FromSize({0, 0});
+    const Rect r{std::max(s.left, 0), std::max(height_ - s.bottom, 0), std::min(s.right, width_),
+                 std::min(height_ - s.top, height_)};
+    return r.empty() ? Rect{} : r;
   }
 
   void quad(Rml::Vector2f uv_offset = {}, Rml::Vector2f uv_scale = Rml::Vector2f(1.f)) {
@@ -637,9 +637,13 @@ private:
         Log.warn("The window has no stencil buffer; RmlUi clip masks fall back to rectangles");
       }
     } else {
-      has_stencil = attach_stencil(gl.targets[target]);
-      bound_ = kUnbound;
-      bind(target);
+      Target& t = gl.targets[target];
+      has_stencil = t.stencil;
+      if (!has_stencil && !gl.target_stencil_failed) {
+        has_stencil = attach_stencil(t);
+        bound_ = kUnbound;
+        bind(target);
+      }
     }
     if (!has_stencil || !use(kTexturedProgram)) {
       stencil_test(false);
@@ -676,8 +680,12 @@ private:
       glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
       holds = mask;
       test = clip_depth(*mask);
+      stencil_ref_ = -1;
     }
-    glStencilFunc(GL_EQUAL, test, 0xff);
+    if (stencil_ref_ != test) {
+      glStencilFunc(GL_EQUAL, test, 0xff);
+      stencil_ref_ = test;
+    }
   }
 
   void render(const Draw& d, const Rml::ColumnMajorMatrix4f& projection) {
@@ -698,14 +706,14 @@ private:
     geometry(*d.geometry, d.transform.get(), d.translation, projection);
   }
 
-  void execute(int layer, const Draw& d, Phase) {
+  void execute(int layer, const Draw& d) {
     const int target = target_of(layer);
     bind(target);
     clip(target, d.clip);
     render(d, projection_);
   }
 
-  void execute(int layer, const Push&, Phase) {
+  void execute(int layer, const Push&) {
     const int target = acquire();
     if (static_cast<int>(layers_.size()) <= layer) layers_.resize(layer + 1, kWindow);
     layers_[layer] = target;
@@ -715,33 +723,30 @@ private:
     glClear(GL_COLOR_BUFFER_BIT);
   }
 
-  void execute(int layer, const Pop&, Phase) {
+  void execute(int layer, const Pop&) {
     release_target(target_of(layer));
     if (layer > 0 && layer < static_cast<int>(layers_.size())) layers_.resize(layer);
   }
 
-  void execute(int, Composite& c, Phase phase) {
-    if (phase != Phase::Window && c.destination == 0) {
-      if (phase == Phase::Prelude) return;
+  void execute(int, const Composite& c) {
+    if (phase_ == Phase::Prelude && (c.destination == 0 || c.source == 0)) return;
+    if (phase_ == Phase::Prepare && c.destination == 0) {
       const int result = filtered(c);
       hold_target(result);
       if (result == primary_) primary_ = -1;
-      c.held = result;
+      gl.held.push_back(result);
       return;
     }
     blit_in(filtered(c), target_of(c.destination), c);
   }
 
-  void execute(int layer, const SaveTexture& c, Phase) {
+  void execute(int layer, const SaveTexture& c) {
     Texture& texture = *c.texture;
     if (texture.name != 0) return;
     glGenTextures(1, &texture.name);
     glBindTexture(GL_TEXTURE_2D, texture.name);
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, texture.width, texture.height);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    texture_parameters(GL_LINEAR);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.framebuffer);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture.name, 0);
     bound_ = kUnbound;
@@ -756,12 +761,18 @@ private:
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
   }
 
-  void execute(int layer, const SaveMask& c, Phase) {
+  void execute(int layer, const SaveMask& c) {
     const int target = acquire();
     hold_target(target);
     copy(target_of(layer), target, nullptr);
-    c.mask->target = target;
-    gl.masks.push_back(c.mask);
+    gl.masks.emplace_back(c.mask.get(), target);
+  }
+
+  static int mask_target(const MaskImage* mask) {
+    for (const auto& [image, target] : gl.masks) {
+      if (image == mask) return target;
+    }
+    return -1;
   }
 
   void copy(int source, int destination, const Composite* scissored) {
@@ -772,20 +783,21 @@ private:
     glBlitFramebuffer(sx, sy, sx + width_, sy + height_, 0, 0, width_, height_, GL_COLOR_BUFFER_BIT, GL_NEAREST);
   }
 
-  void blur(float sigma, int source_destination, int temp, Rml::Rectanglei window) {
+  void blur(float sigma, int source_destination, int temp, Rect window) {
     const auto params = ui_blur::parameters(sigma);
-    Rml::Rectanglei region = window;
+    Rect region = window;
     use(kPassthroughProgram);
     glUniform4f(program_->tint, 1.f, 1.f, 1.f, 1.f);
     scissor_pixels(region);
-    // Halve with bilinear filtering first, so that large radii blur at a reduced resolution.
     glViewport(0, 0, width_ / 2, height_ / 2);
     bound_ = kUnbound;
     const Rml::Vector2f uv_scale = {width_ % 2 == 1 ? 1.f - 1.f / static_cast<float>(width_) : 1.f,
                                     height_ % 2 == 1 ? 1.f - 1.f / static_cast<float>(height_) : 1.f};
     for (int i = 0; i < params.levels; ++i) {
-      region.p0 = (region.p0 + Rml::Vector2i(1)) / 2;
-      region.p1 = Rml::Math::Max(region.p1 / 2, region.p0);
+      region.left = (region.left + 1) / 2;
+      region.top = (region.top + 1) / 2;
+      region.right = std::max(region.right / 2, region.left);
+      region.bottom = std::max(region.bottom / 2, region.top);
       const bool from_source = i % 2 == 0;
       sample(from_source ? source_destination : temp);
       glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.targets[from_source ? temp : source_destination].framebuffer);
@@ -801,8 +813,8 @@ private:
     use(kBlurProgram);
     const auto weights = ui_blur::weights(params.sigma);
     glUniform1fv(program_->weights, ui_blur::kWeights, weights.data());
-    glUniform2f(program_->tex_min, (region.p0.x + .5f) / width_, (region.p0.y + .5f) / height_);
-    glUniform2f(program_->tex_max, (region.p1.x - .5f) / width_, (region.p1.y - .5f) / height_);
+    glUniform2f(program_->tex_min, (region.left + .5f) / width_, (region.top + .5f) / height_);
+    glUniform2f(program_->tex_max, (region.right - .5f) / width_, (region.bottom - .5f) / height_);
     glUniform2f(program_->uv_offset, 0.f, 0.f);
     glUniform2f(program_->uv_scale, 1.f, 1.f);
     sample(temp);
@@ -811,23 +823,22 @@ private:
     quad();
     sample(source_destination);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.targets[temp].framebuffer);
-    // A transparent border keeps linear upscaling from pulling in texels outside the region.
-    scissor_pixels(region.Extend(1));
+    scissor_pixels({region.left - 1, region.top - 1, region.right + 1, region.bottom + 1});
     glClear(GL_COLOR_BUFFER_BIT);
     scissor_pixels(region);
     glUniform2f(program_->texel_offset, 1.f / width_, 0.f);
     quad();
-    // Upscale into the window region, then again by an exact power of two where that differs, which
-    // keeps the result from jittering at high pass levels.
     scissor_pixels(window);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, gl.targets[temp].framebuffer);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.targets[source_destination].framebuffer);
-    glBlitFramebuffer(region.p0.x, region.p0.y, region.p1.x, region.p1.y, window.p0.x, window.p0.y, window.p1.x,
-                      window.p1.y, GL_COLOR_BUFFER_BIT, GL_LINEAR);
-    const Rml::Vector2i target_min = region.p0 * (1 << params.levels), target_max = region.p1 * (1 << params.levels);
-    if (target_min != window.p0 || target_max != window.p1) {
-      glBlitFramebuffer(region.p0.x, region.p0.y, region.p1.x, region.p1.y, target_min.x, target_min.y, target_max.x,
-                        target_max.y, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    glBlitFramebuffer(region.left, region.top, region.right, region.bottom, window.left, window.top, window.right,
+                      window.bottom, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    const int scale = 1 << params.levels;
+    const Rect scaled{region.left * scale, region.top * scale, region.right * scale, region.bottom * scale};
+    if (scaled.left != window.left || scaled.top != window.top || scaled.right != window.right ||
+        scaled.bottom != window.bottom) {
+      glBlitFramebuffer(region.left, region.top, region.right, region.bottom, scaled.left, scaled.top, scaled.right,
+                        scaled.bottom, GL_COLOR_BUFFER_BIT, GL_LINEAR);
     }
     bound_ = source_destination;
   }
@@ -839,7 +850,7 @@ private:
     return true;
   }
 
-  void filter(const std::vector<Filter>& filters, Rml::Rectanglei window) {
+  void filter(const std::vector<Filter>& filters, Rect window) {
     stencil_test(false);
     for (const auto& f : filters) {
       scissor_pixels(window);
@@ -847,7 +858,8 @@ private:
       case FilterKind::Opacity:
       case FilterKind::ColorMatrix:
       case FilterKind::Mask: {
-        if (f.kind == FilterKind::Mask && (!f.mask || f.mask->target < 0)) break;
+        const int mask = f.kind == FilterKind::Mask ? mask_target(f.mask.get()) : -1;
+        if (f.kind == FilterKind::Mask && mask < 0) break;
         const ProgramId id = f.kind == FilterKind::Opacity ? kPassthroughProgram
                              : f.kind == FilterKind::Mask  ? kBlendMaskProgram
                                                            : kColorMatrixProgram;
@@ -859,7 +871,7 @@ private:
         } else {
           glActiveTexture(GL_TEXTURE1);
           glBindSampler(1, 0);
-          sample(f.mask->target);
+          sample(mask);
           glActiveTexture(GL_TEXTURE0);
         }
         glDisable(GL_BLEND);
@@ -881,8 +893,8 @@ private:
         use(kDropShadowProgram);
         glDisable(GL_BLEND);
         glUniform4fv(program_->color, 1, f.color.data());
-        glUniform2f(program_->tex_min, (window.p0.x + .5f) / width_, (window.p0.y + .5f) / height_);
-        glUniform2f(program_->tex_max, (window.p1.x - .5f) / width_, (window.p1.y - .5f) / height_);
+        glUniform2f(program_->tex_min, (window.left + .5f) / width_, (window.top + .5f) / height_);
+        glUniform2f(program_->tex_max, (window.right - .5f) / width_, (window.bottom - .5f) / height_);
         sample(primary_);
         bind(ensure(secondary_));
         quad(Rml::Vector2f(f.offset.x, f.offset.y) / Rml::Vector2f(-static_cast<float>(width_), static_cast<float>(height_)));
@@ -905,10 +917,10 @@ private:
   }
 
   void blit_in(int input, int destination, const Composite& c) {
-    if (input < 0 || !use(kPassthroughProgram)) return;
+    if (input < 0) return;
     bind(destination);
     clip(destination, c.clip);
-    use(kPassthroughProgram);
+    if (!use(kPassthroughProgram)) return;
     glUniform4f(program_->tint, 1.f, 1.f, 1.f, 1.f);
     scissor(c.scissor);
     sample(input);
@@ -928,6 +940,9 @@ private:
   }
 
   SavedState& state_;
+  Phase phase_ = Phase::Window;
+  std::size_t next_held_ = 0; // gl.held entries the window's pass has blitted
+  int stencil_ref_ = -1;      // the value glStencilFunc tests against, -1 when unknown
   int width_ = 0, height_ = 0; // UI viewport
   int x_ = 0, y_ = 0;          // the viewport's lower-left corner in the window
   Rml::ColumnMajorMatrix4f projection_;
@@ -962,27 +977,39 @@ void release(Frame& frame) {
 } // namespace
 
 void prepare(Frame& frame) {
-  const bool layers = (!frame.prelude.empty() || frame.hoisted) && frame.width > 0 && frame.height > 0;
-  if (!layers && frame.saved_layers.empty()) {
+  if ((frame.layered || !frame.prelude.empty()) && program(kPassthroughProgram) == nullptr) {
+    if (!std::exchange(gl.reported_flat, true)) Log.warn("RmlUi layers draw as with effects off");
+    flatten(frame);
+  }
+  const bool hoisted = frame.hoisted && frame.width > 0 && frame.height > 0;
+  if (!hoisted && frame.prelude.empty() && frame.saved_layers.empty()) {
     return;
   }
   SavedState saved;
   ready();
   begin_state();
-  Pass pass(saved, frame.width, frame.height, 0, 0);
-  for (auto& layer : frame.saved_layers) pass.render_saved(layer);
-  frame.saved_layers.clear();
-  if (layers) {
-    fit_targets(frame.width, frame.height);
-    pass.run(frame.prelude, Phase::Prelude);
-    pass.run(frame.commands, Phase::Prepare);
+  if (!frame.saved_layers.empty()) {
+    Pass pass(saved, frame.width, frame.height, 0, 0);
+    for (auto& layer : frame.saved_layers) pass.render_saved(layer);
+    frame.saved_layers.clear();
+  }
+  for (const auto& prelude : frame.prelude) {
+    if (prelude.width <= 0 || prelude.height <= 0) continue;
+    fit_targets(prelude.width, prelude.height);
+    Pass pass(saved, prelude.width, prelude.height, 0, 0);
+    pass.run(prelude.commands, Phase::Prelude);
     pass.release_temporaries();
   }
   frame.prelude.clear();
+  if (hoisted) {
+    fit_targets(frame.width, frame.height);
+    Pass pass(saved, frame.width, frame.height, 0, 0);
+    pass.run(frame.commands, Phase::Prepare);
+    pass.release_temporaries();
+  }
 }
 
-void draw(Frame& frame, int surface_width, int surface_height) {
-  (void)surface_width;
+void draw(Frame& frame, int, int surface_height) {
   if (frame.commands.empty() && frame.dead_geometry.empty() && frame.dead_textures.empty() && gl.targets.empty()) {
     return;
   }
@@ -995,10 +1022,9 @@ void draw(Frame& frame, int surface_width, int surface_height) {
     gl.window_clip.reset();
     pass.run(frame.commands, Phase::Window);
   }
-  // Nothing outlives the frame; targets go back to the pool, and the pool goes when the UI stops using it.
   std::fill(gl.uses.begin(), gl.uses.end(), Use::Free);
-  for (const auto& mask : gl.masks) mask->target = -1;
   gl.masks.clear();
+  gl.held.clear();
   gl.layer_clip.reset();
   gl.window_clip.reset();
   gl.idle = std::exchange(gl.used, false) ? 0 : gl.idle + 1;

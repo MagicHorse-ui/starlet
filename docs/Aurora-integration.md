@@ -96,9 +96,11 @@ the size of the UI viewport (RGBA8, plus one shared 8-bit stencil buffer when a 
 and the targets are freed after the UI is hidden or about 600 frames without layers. A layer whose
 filters only scale its colours (`brightness`, or `opacity` over a single draw) is folded into its
 parent instead. Layers that read nothing from the window, such as `box-shadow` and filtered
-elements, render before the window's render pass, up to two that composite into the window per
-frame; `backdrop-filter` reads the window mid-pass. Each effect program links on first use; one that
-fails is logged once and its filter is skipped.
+elements, render before the window's render pass; `backdrop-filter` reads the window mid-pass. At
+most two targets per frame stay held past their layer: hoisted layers that composite into the window,
+and `mask-image` masks. Past that, layers render in the window's pass and masks are not applied.
+Each effect program links on first use; one that fails is logged once and its filter is skipped.
+Without the copy program, layers draw as with effects off.
 `AURORA_STARLET_UI_EFFECTS=0` turns effects off and draws as before effects existed: no layer
 targets and no window stencil, and `box-shadow` draws straight into its texture.
 On Mali-G31 (libmali r20p0) at 640x480, a settings window with box-shadows took about 0.5 ms more

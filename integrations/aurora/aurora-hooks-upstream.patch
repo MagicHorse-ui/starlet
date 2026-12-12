@@ -1,4 +1,4 @@
-From 85f9739a37177a217107336cccebc050661dda89 Mon Sep 17 00:00:00 2001
+From 9a8f957a5622816212f62f8bd4f1dcaa6d96a1a5 Mon Sep 17 00:00:00 2001
 From: Producdevity <y.gherbi.dev@gmail.com>
 Date: Tue, 17 Nov 2026 14:52:49 +0100
 Subject: [PATCH 1/4] Add an AURORA_RENDERER=starlet path without Dawn
@@ -22,8 +22,8 @@ under Starlet. RmlUi and ImGui are not available under Starlet.
  lib/dolphin/gx/GXTransform.cpp               |  7 ++-
  lib/gx/fifo.cpp                              |  8 ++-
  lib/starlet_stub/starlet_backend/backend.hpp | 16 ++++++
- lib/window.cpp                               | 36 +++++++++++-
- 9 files changed, 170 insertions(+), 22 deletions(-)
+ lib/window.cpp                               | 37 ++++++++++++-
+ 9 files changed, 171 insertions(+), 22 deletions(-)
  create mode 100644 lib/starlet_stub/starlet_backend/backend.hpp
 
 diff --git a/cmake/aurora_gx.cmake b/cmake/aurora_gx.cmake
@@ -329,7 +329,7 @@ index 3c62a6d..83d7c36 100644
                    "FIFO processor made invalid progress: processed {} of {} remaining bytes", result.bytesProcessed,
 diff --git a/lib/starlet_stub/starlet_backend/backend.hpp b/lib/starlet_stub/starlet_backend/backend.hpp
 new file mode 100644
-index 0000000..e7ffa84
+index 0000000..227e0e5
 --- /dev/null
 +++ b/lib/starlet_stub/starlet_backend/backend.hpp
 @@ -0,0 +1,16 @@
@@ -343,14 +343,14 @@ index 0000000..e7ffa84
 +constexpr bool enabled() noexcept { return false; }
 +inline void process(const std::uint8_t*, std::size_t) {}
 +inline void end_frame() {}
-+inline void set_gl_attributes() {}
++inline bool set_gl_attributes() { return false; }
 +inline bool initialize() { return false; }
 +inline void shutdown() {}
 +inline const void* texture_data(const void* data, std::size_t) { return data; }
 +inline void note_display_list(const void*, std::size_t) {}
 +} // namespace aurora::starlet_backend
 diff --git a/lib/window.cpp b/lib/window.cpp
-index f0674e1..82fc8d6 100644
+index f0674e1..5f94832 100644
 --- a/lib/window.cpp
 +++ b/lib/window.cpp
 @@ -11,6 +11,9 @@
@@ -363,16 +363,17 @@ index f0674e1..82fc8d6 100644
  
  #include <aurora/aurora.h>
  #include <aurora/event.h>
-@@ -384,6 +387,29 @@ bool create_window(AuroraBackend backend) {
+@@ -384,6 +387,30 @@ bool create_window(AuroraBackend backend) {
      width = 1280;
      height = 960;
    }
 +#ifdef AURORA_ENABLE_GX
 +  const bool starlet = starlet_backend::enabled();
++  bool stencil = false;
 +  if (starlet) {
 +    // SDL cannot add OpenGL to a window later, so the flag and the context attributes come first.
 +    flags |= SDL_WINDOW_OPENGL;
-+    starlet_backend::set_gl_attributes();
++    stencil = starlet_backend::set_gl_attributes();
 +    // The sdl3shim "sdl2" driver wraps a firmware SDL2 that has no compositor: the window must be
 +    // the panel's size, without high-DPI scaling.
 +    const char* videoDriver = SDL_GetCurrentVideoDriver();
@@ -388,12 +389,12 @@ index f0674e1..82fc8d6 100644
 +    }
 +  }
 +#else
-+  constexpr bool starlet = false;
++  constexpr bool starlet = false, stencil = false;
 +#endif
    if (width < 640) {
      width = 640;
    }
-@@ -411,9 +437,17 @@ bool create_window(AuroraBackend backend) {
+@@ -411,9 +438,17 @@ bool create_window(AuroraBackend backend) {
        SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, SDL_GetError());
    TRY(SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, flags), "Failed to set {}: {}",
        SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, SDL_GetError());
@@ -403,7 +404,7 @@ index f0674e1..82fc8d6 100644
 +                             backend != BACKEND_NULL && !starlet),
        "Failed to set {}: {}", SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN, SDL_GetError());
    g_window = SDL_CreateWindowWithProperties(props);
-+  if (g_window == nullptr && starlet) {
++  if (g_window == nullptr && stencil) {
 +    // Without a stencil buffer the UI's clip masks fall back to rectangles.
 +    Log.warn("Could not create the window ({}); retrying without a stencil buffer", SDL_GetError());
 +    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
@@ -416,7 +417,7 @@ index f0674e1..82fc8d6 100644
 2.56.0
 
 
-From 903436c0121872e2d398a2d2e36aef166abbd932 Mon Sep 17 00:00:00 2001
+From 1698eb0ba2fa249bd5714a0af4f3643b830231ec Mon Sep 17 00:00:00 2001
 From: Producdevity <y.gherbi.dev@gmail.com>
 Date: Tue, 17 Nov 2026 21:24:53 +0100
 Subject: [PATCH 2/4] Offer SDL events to the Starlet overlay and build it when
@@ -459,7 +460,7 @@ index 6ea1245..417b48f 100644
      set(AURORA_STARLET_BRIDGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/lib/starlet_stub")
  endif ()
 diff --git a/lib/starlet_stub/starlet_backend/backend.hpp b/lib/starlet_stub/starlet_backend/backend.hpp
-index e7ffa84..af0ff30 100644
+index 227e0e5..007afbf 100644
 --- a/lib/starlet_stub/starlet_backend/backend.hpp
 +++ b/lib/starlet_stub/starlet_backend/backend.hpp
 @@ -3,6 +3,8 @@
@@ -478,7 +479,7 @@ index e7ffa84..af0ff30 100644
 +inline bool overlay_event(const union SDL_Event&) { return false; }
  } // namespace aurora::starlet_backend
 diff --git a/lib/window.cpp b/lib/window.cpp
-index 82fc8d6..c3a84c6 100644
+index 5f94832..bbeada3 100644
 --- a/lib/window.cpp
 +++ b/lib/window.cpp
 @@ -211,6 +211,9 @@ void sync_paused() {
@@ -495,7 +496,7 @@ index 82fc8d6..c3a84c6 100644
 2.56.0
 
 
-From 670eba2d64855810f5e700f19b573cf51c1a1a69 Mon Sep 17 00:00:00 2001
+From 78e6472e620eac0e2a2625ee3e3c98b2670f20b9 Mon Sep 17 00:00:00 2001
 From: Producdevity <y.gherbi.dev@gmail.com>
 Date: Thu, 26 Nov 2026 23:08:38 +0100
 Subject: [PATCH 3/4] Draw RmlUi through the Starlet bridge under
@@ -636,7 +637,7 @@ index 785cda1..d246797 100644
  
  } // namespace aurora::rmlui
 diff --git a/lib/starlet_stub/starlet_backend/backend.hpp b/lib/starlet_stub/starlet_backend/backend.hpp
-index af0ff30..1cc235f 100644
+index 007afbf..b3bb3e6 100644
 --- a/lib/starlet_stub/starlet_backend/backend.hpp
 +++ b/lib/starlet_stub/starlet_backend/backend.hpp
 @@ -4,6 +4,10 @@
@@ -661,7 +662,7 @@ index af0ff30..1cc235f 100644
 2.56.0
 
 
-From f6f3d2a20d3ebfeac79323b01ba830787c568a9b Mon Sep 17 00:00:00 2001
+From d343537dfd3e19c868e3b225470758408cc21311 Mon Sep 17 00:00:00 2001
 From: Producdevity <y.gherbi.dev@gmail.com>
 Date: Sat, 5 Dec 2026 01:12:53 +0100
 Subject: [PATCH 4/4] Report the console EFB model to game code

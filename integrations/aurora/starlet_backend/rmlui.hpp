@@ -7,17 +7,7 @@
 // RmlUi under AURORA_RENDERER=starlet, upstream tree with AURORA_ENABLE_RMLUI. RmlUi renders on
 // the main thread into a recording; the GL thread draws the recording into the window's
 // framebuffer after the game frame, in the same render pass, before the overlay and the swap.
-//
-// With UI effects on (the default; AURORA_STARLET_UI_EFFECTS=0 turns them off), layers render
-// into offscreen targets the size of the UI viewport, as in RmlUi's GL3 renderer: filters
-// (blur, drop-shadow, colour matrices, opacity), backdrop-filter, mask-image and clip masks in
-// the stencil buffer. A layer that only scales its draws' colours (opacity of a single draw,
-// brightness) is folded into its parent and never drawn offscreen. Layers that read nothing from
-// the window, such as box-shadow, render before the window's pass.
-//
-// With effects off, layers are never drawn offscreen: opacity and brightness scale the colours of
-// the layer's draws, other filters, clip masks and mask images are ignored, and box-shadow draws
-// straight into its texture, without blur.
+// docs/Aurora-integration.md describes what UI effects on and off draw.
 namespace aurora::starlet_backend::rmlui {
 
 struct Frame;

@@ -637,7 +637,7 @@ void process(const std::uint8_t* data, std::size_t size) {
 }
 
 #if STARLET_AURORA_UPSTREAM
-void set_gl_attributes() {
+bool set_gl_attributes() {
   // SDL needs these before the window exists. The EFB is the only depth and colour Starlet
   // renders; the window's framebuffer only receives the presented frame.
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
@@ -649,7 +649,9 @@ void set_gl_attributes() {
   SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
   SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
   // RmlUi clip masks drawn straight into the window use its stencil.
-  SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, rmlui::effects() ? 8 : 0);
+  const bool stencil = rmlui::effects();
+  SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, stencil ? 8 : 0);
+  return stencil;
 }
 
 bool initialize() {
