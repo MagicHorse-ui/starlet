@@ -21,7 +21,8 @@ void check(bool ok, const char* what) {
 using Mails = std::vector<std::pair<std::uint32_t, bool>>;
 
 struct FakeHost : Host {
-    std::vector<std::uint8_t> main = std::vector<std::uint8_t>(0x100000);
+    std::vector<std::uint8_t> main;
+    std::vector<std::uint8_t> mem2;
     std::vector<std::uint8_t> aram_bytes = std::vector<std::uint8_t>(kAramBytes);
     Mails mails;
     std::vector<std::string> lines;
@@ -29,21 +30,32 @@ struct FakeHost : Host {
     void send_mail(std::uint32_t mail, bool interrupt) override { mails.emplace_back(mail, interrupt); }
     void raise_interrupt() override {}
     void post_interrupt() override {}
+    explicit FakeHost(std::uint32_t main_bytes = 0x100000, std::uint32_t mem2_bytes = 0)
+        : main(main_bytes), mem2(mem2_bytes) {}
+
     std::uint8_t* main_memory(std::uint32_t address, std::uint32_t size) override {
-        return address < main.size() && size <= main.size() - address ? &main[address] : nullptr;
+        std::vector<std::uint8_t>& m = address >= 0x10000000u ? mem2 : main;
+        if (&m == &mem2) address -= 0x10000000u;
+        return address < m.size() && size <= m.size() - address ? &m[address] : nullptr;
     }
     const std::uint8_t* aram() override { return aram_bytes.data(); }
     void log(const char* line) override { lines.emplace_back(line); }
     Mails take() { return std::exchange(mails, {}); }
 
     void put16(std::uint32_t address, std::uint16_t v) {
-        main[address] = static_cast<std::uint8_t>(v >> 8);
-        main[address + 1] = static_cast<std::uint8_t>(v);
+        std::uint8_t* p = main_memory(address, 2);
+        p[0] = static_cast<std::uint8_t>(v >> 8);
+        p[1] = static_cast<std::uint8_t>(v);
     }
     void put32(std::uint32_t address, std::uint32_t v) {
         put16(address, static_cast<std::uint16_t>(v >> 16));
         put16(address + 2, static_cast<std::uint16_t>(v));
     }
+    std::uint16_t get16(std::uint32_t address) {
+        const std::uint8_t* p = main_memory(address, 2);
+        return static_cast<std::uint16_t>((p[0] << 8) | p[1]);
+    }
+    std::uint32_t get32(std::uint32_t address) { return (static_cast<std::uint32_t>(get16(address)) << 16) | get16(address + 2); }
 };
 
 void coefficients() {
@@ -177,6 +189,61 @@ void wii_protocol() {
     check(other.take().empty() && other.lines.size() == 1, "ax wii: a list must start with BABE");
 }
 
+
+// Voices advance through the accelerator: a one-shot stops at its loop address, a looping voice
+// wraps, linear SRC reads ratio-many samples, ADPCM skips frame headers, and idle voices stay.
+void wii_voices() {
+    FakeHost host(0x01800000, 0x04000000);
+    const std::uint32_t list = 0x1000, a = 0x2000, b = 0x2100, c = 0x2200, d = 0x2300;
+    const std::uint16_t words[] = {0x0, 0x8000, 0x3000, 0x4, 0x8000, 0x2000, 0xE, 0x0};
+    for (std::uint32_t i = 0; i < 8; ++i) host.put16(list + i * 2, words[i]);
+
+    const auto voice = [&](std::uint32_t pb, std::uint32_t next, std::uint16_t src, std::uint16_t looping,
+                           std::uint16_t format, std::uint32_t loop, std::uint32_t end, std::uint32_t cur) {
+        host.put32(pb + 0x00, next);
+        host.put16(pb + 0x08, src);
+        host.put16(pb + 0x10, 1);
+        host.put16(pb + 0x6E, looping);
+        host.put16(pb + 0x70, format);
+        host.put32(pb + 0x72, loop);
+        host.put32(pb + 0x76, end);
+        host.put32(pb + 0x7A, cur);
+        host.put16(pb + 0x9E, 0x800);
+    };
+    // PCM16 one-shot in MEM2, nearest; its loop address is a zero buffer in MEM1.
+    voice(a, 0x80000000u | b, 2, 0, 0x0A, 0x4000, 0x08000000u + 99, 0x08000000u);
+    for (std::uint32_t i = 0; i < 100; ++i) host.put16(0x10000000u + i * 2, static_cast<std::uint16_t>(100 + i));
+    // PCM8 looping over ten samples, linear SRC at half rate.
+    voice(b, 0x80000000u | c, 1, 1, 0x19, 0x6000, 0x6009, 0x6005);
+    host.put32(b + 0xA6, 0x8000);
+    host.put16(b + 0xAA, 0x4000);
+    // ADPCM, nearest, from the first sample after a frame header; headers count up.
+    voice(c, 0x80000000u | d, 2, 0, 0x00, 0xE000, 0xE145, 0xE002);
+    for (std::uint32_t k = 0; k < 20; ++k) host.main[0x7000 + k * 8] = static_cast<std::uint8_t>(0x10 + k);
+    voice(d, 0, 2, 0, 0x0A, 0, 0x100, 0x12345678);
+    host.put16(d + 0x10, 0);
+
+    auto m = create_microcode(kAxWiiHash, host);
+    m->start();
+    const auto frame = [&] {
+        m->mail(0xBABE0010u);
+        m->mail(0x80000000u | list);
+        m->mail(0xCDD10000u);
+    };
+    frame();
+    check(host.get32(a + 0x7A) == 0x08000000u + 96 && host.get16(a + 0x10) == 1, "ax wii: nearest reads 96 samples");
+    check(host.get16(a + 0xAC) == 192 && host.get16(a + 0xB2) == 195, "ax wii: the last four samples are kept");
+    check(host.get32(b + 0x7A) == 0x6003 && host.get16(b + 0xAA) == 0x4000 && host.get16(b + 0x10) == 1,
+          "ax wii: linear SRC at half rate reads 48 samples and a looping voice wraps");
+    check(host.get32(c + 0x7A) == 0xE06E && host.get16(c + 0xA0) == 0x16, "ax wii: ADPCM skips headers and loads their scale");
+    check(host.get32(d + 0x7A) == 0x12345678, "ax wii: a stopped voice is left alone");
+    frame();
+    check(host.get32(a + 0x7A) == 0x4000 && host.get16(a + 0x10) == 0, "ax wii: a one-shot ends on its loop address");
+    frame();
+    check(host.get32(a + 0x7A) == 0x4000, "ax wii: an ended voice stays");
+    check(host.lines.empty(), "ax wii: voices log nothing");
+}
+
 } // namespace
 
 int main() {
@@ -184,6 +251,7 @@ int main() {
     protocol();
     workload();
     wii_protocol();
+    wii_voices();
     if (failures) return 1;
     std::printf("dsp ax: ok\n");
     return 0;

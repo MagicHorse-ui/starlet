@@ -22,6 +22,7 @@
 // low-pass filter (the parameter block is two words shorter and its stream loop counter
 // moves up), a two-tap linear resampler, a single mixing routine per voice picked by the
 // whole mixer control, and its scratch area four words lower.
+#include "accelerator.hpp"
 #include "jaudio.hpp"
 #include "starlet/dsp/coef_rom.hpp"
 
@@ -124,105 +125,20 @@ u16 mid40(s64 acc) {
 // The product register with the multiplier doubling its result (m2).
 s64 rounded_product(s64 prod) { return (prod & 0x10000) ? (prod + 0x8000) & ~s64(0xFFFF) : (prod + 0x7FFF) & ~s64(0xFFFF); }
 
-// The audio accelerator, as Dolphin's DSPAccelerator.cpp.
-struct Accelerator {
-    const u8* aram = nullptr;
-    u32 start = 0, end = 0, current = 0;
-    u16 format = 0, pred_scale = 0;
-    s16 gain = 0, yn1 = 0, yn2 = 0;
-    s16 coefs[16] = {};
-    bool stopped = false;
-    bool overflow = false;
-
-    u8 read(u32 address) const { return aram[address & (kAramBytes - 1)]; }
-    void set_start(u32 a) { start = a & 0x3FFFFFFF; }
-    void set_end(u32 a) { end = a & 0x3FFFFFFF; }
-    void set_current(u32 a) { current = a & 0xBFFFFFFF; }
-    void set_yn2(u16 v) {
-        yn2 = static_cast<s16>(v);
-        stopped = false;
-    }
-    void set_pred_scale(u16 v) { pred_scale = v & 0x7F; }
-
-    u16 current_sample() const {
-        switch (format & 3) {
-        case 0: {
-            const u16 v = read(current >> 1);
-            return (current & 1) ? (v & 0xF) : (v >> 4);
-        }
-        case 1: return read(current);
-        case 2: return static_cast<u16>((read(current * 2) << 8) | read(current * 2 + 1));
-        default: return 0;
-        }
-    }
-
-    u16 sample() {
-        if (stopped) return 0;
-        const u16 decode = (format >> 2) & 3;
-        s16 raw = (decode == 1 || decode == 3) ? 0 : static_cast<s16>(current_sample());
-        const int idx = (pred_scale >> 4) & 7;
-        const s32 coef1 = coefs[idx * 2], coef2 = coefs[idx * 2 + 1];
-        u16 val = 0;
-        u8 step = 0;
-        if (decode == 0) {
-            raw &= 0xF;
-            const int scale = 1 << (pred_scale & 0xF);
-            if (raw >= 8) raw -= 16;
-            s32 v = scale * raw + ((0x400 + coef1 * yn1 + coef2 * yn2) >> 11);
-            v = v > 0x7FFF ? 0x7FFF : v < -0x8000 ? -0x8000 : v;
-            val = static_cast<u16>(v);
-            step = 2;
-            yn2 = yn1;
-            yn1 = static_cast<s16>(val);
-            current += 1;
-            if ((end & 0xF) == 0 && current == end) {
-                current = start + 1;
-            } else if ((end & 0xF) == 1 && current == end - 1) {
-                current = start;
-            } else if ((current & 15) == 0) {
-                pred_scale = read((current & ~15u) >> 1);
-                current += 2;
-                step += 2;
-            }
-        } else {
-            int shift = 0;
-            switch ((format >> 4) & 3) {
-            case 0: shift = 11; break;
-            case 1: shift = 0; break;
-            case 2: shift = 16; break;
-            default: break;
-            }
-            const s32 v = ((static_cast<s32>(gain) * raw) >> shift) + (((coef1 * yn1) >> shift) + ((coef2 * yn2) >> shift));
-            val = static_cast<u16>(v);
-            yn2 = yn1;
-            yn1 = static_cast<s16>(val);
-            step = 2;
-            if (decode != 1) current += 1;
-        }
-        if (current == end + step - 1) {
-            current = start;
-            stopped = true;
-            overflow = true;
-        }
-        set_current(current);
-        return val;
-    }
-};
-
 // The version is a template argument so that its addresses stay constants in the mixing loops.
 template <bool Early>
 class Ax final : public Microcode {
 public:
     Ax(Host& host, const Options& options)
         : host_(host), verbosity_(options.verbosity), skip_voices_(options.skip_voices), coef_(coef_rom()) {
-        accel_.aram = host.aram();
+        accel_.memory.bytes = host.aram();
     }
     const char* name() const override { return v_.name; }
 
     void start() override {
         std::memset(dram_, 0, sizeof dram_);
-        accel_ = Accelerator{};
-        accel_.aram = host_.aram();
+        accel_ = Accelerator<AramMemory>{};
+        accel_.memory.bytes = host_.aram();
         dram_[0xE1B] = 0x0E80;
         wait_ = Wait::list_length;
         host_.send_mail(0xDCD10000u, true);
@@ -612,7 +528,7 @@ private:
 
     // Accelerator setup from the parameter block, and its state written back.
     void load_accelerator() {
-        Accelerator& a = accel_;
+        Accelerator<AramMemory>& a = accel_;
         a.format = dram_[kPbAddrFormat];
         a.set_start(static_cast<u32>(hilo(dram_[0xBB9], dram_[0xBBA])));
         a.set_end(static_cast<u32>(hilo(dram_[0xBBB], dram_[0xBBC])));
@@ -947,7 +863,7 @@ private:
     const bool skip_voices_;
     const s16* coef_;
     u16 dram_[kDramWords] = {};
-    Accelerator accel_;
+    Accelerator<AramMemory> accel_;
     Wait wait_ = Wait::stalled;
     u16 list_bytes_ = 0;
     u16 ar0_ = 0;
