@@ -1,6 +1,7 @@
 #include "starlet/gx/texture.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -27,11 +28,12 @@ std::uint8_t e4(unsigned n) { return static_cast<std::uint8_t>(n * 17); }
 std::uint8_t e5(unsigned n) { return static_cast<std::uint8_t>((n << 3) | (n >> 2)); }
 std::uint8_t e6(unsigned n) { return static_cast<std::uint8_t>((n << 2) | (n >> 4)); }
 Color rgb565(unsigned n) { return {e5(n >> 11), e6((n >> 5) & 63), e5(n & 31), 255}; }
+// Both encodings are computed and selected, so tile decodes vectorize.
 Color rgb5a3(unsigned n) {
-    if (n & 0x8000) return {e5((n >> 10) & 31), e5((n >> 5) & 31), e5(n & 31), 255};
     const unsigned a = (n >> 12) & 7;
-    return {e4((n >> 8) & 15), e4((n >> 4) & 15), e4(n & 15),
-            static_cast<std::uint8_t>((a << 5) | (a << 2) | (a >> 1))};
+    const bool opaque = (n & 0x8000) != 0;
+    return {opaque ? e5((n >> 10) & 31) : e4((n >> 8) & 15), opaque ? e5((n >> 5) & 31) : e4((n >> 4) & 15),
+            opaque ? e5(n & 31) : e4(n & 15), opaque ? std::uint8_t{255} : static_cast<std::uint8_t>((a << 5) | (a << 2) | (a >> 1))};
 }
 Color ia8(const std::uint8_t* p) { return {p[1], p[1], p[1], p[0]}; }
 unsigned palette_index(TextureFormat format, const std::uint8_t* tile, unsigned n) {
@@ -44,11 +46,9 @@ Color palette_color(TexturePaletteFormat format, const std::uint8_t* p) {
     if (format == TexturePaletteFormat::rgb565) return rgb565(be16(p));
     return rgb5a3(be16(p));
 }
-Color cmpr(const std::uint8_t* tile, unsigned x, unsigned y, TextureCmprModel model) {
-    const auto* block = tile + ((y / 4) * 2 + x / 4) * 8;
+Color cmpr_color(const std::uint8_t* block, unsigned selector, TextureCmprModel model) {
     const auto a = be16(block), b = be16(block + 2);
     const Color c0 = rgb565(a), c1 = rgb565(b);
-    const unsigned selector = (block[4 + y % 4] >> (6 - 2 * (x % 4))) & 3;
     if (selector == 0) return c0;
     if (selector == 1) return c1;
     if (a <= b && selector == 3 && model == TextureCmprModel::s3tc_candidate_v1) return {0,0,0,0};
@@ -64,7 +64,7 @@ Color cmpr(const std::uint8_t* tile, unsigned x, unsigned y, TextureCmprModel mo
     }
     return out;
 }
-Color direct_color(TextureFormat format, const std::uint8_t* tile, unsigned n, unsigned x, unsigned y, TextureCmprModel model) {
+Color direct_color(TextureFormat format, const std::uint8_t* tile, unsigned n) {
     switch (format) {
     case TextureFormat::i4: {
         const auto i = e4((tile[n / 2] >> ((n & 1) ? 0 : 4)) & 15);
@@ -79,8 +79,7 @@ Color direct_color(TextureFormat format, const std::uint8_t* tile, unsigned n, u
     case TextureFormat::rgb565: return rgb565(be16(tile + n * 2));
     case TextureFormat::rgb5a3: return rgb5a3(be16(tile + n * 2));
     case TextureFormat::rgba8: return {tile[n*2+1],tile[32+n*2],tile[33+n*2],tile[n*2]};
-    case TextureFormat::cmpr: return cmpr(tile, x, y, model);
-    default: return {}; // Indexed formats are handled before this dispatch.
+    default: return {}; // CMPR and indexed formats are decoded by their own walks.
     }
 }
 template<class F> void walk(const TextureLevel& level, Tile tile, const std::uint8_t* source, F visit) {
@@ -95,6 +94,55 @@ template<class F> void walk(const TextureLevel& level, Tile tile, const std::uin
             }
         }
     }
+}
+// Writes texel(tile bytes, index in tile, x, y) for every texel of a level; TW x TH texels per TB-byte tile.
+template<unsigned TW, unsigned TH, unsigned TB, class F> void decode_level(TextureLevel& level, const std::uint8_t* source, F texel) {
+    const unsigned width = level.width, height = level.height;
+    const std::uint8_t* tile = source + level.source_offset;
+    std::uint8_t* rgba = level.rgba.data();
+    for (unsigned by = 0; by < height; by += TH) {
+        const unsigned rows = std::min(TH, height - by);
+        for (unsigned bx = 0; bx < width; bx += TW, tile += TB) {
+            std::uint8_t* out = rgba + (std::size_t{by} * width + bx) * 4;
+            if (rows == TH && width - bx >= TW) {
+                // A whole tile into a buffer, then rows out: this form vectorizes.
+                std::array<Color, TW * TH> texels;
+                for (unsigned i = 0; i < TW * TH; ++i) texels[i] = texel(tile, i, i % TW, i / TW);
+                for (unsigned y = 0; y < TH; ++y, out += std::size_t{width} * 4) std::memcpy(out, texels.data() + y * TW, TW * 4);
+                continue;
+            }
+            const unsigned cols = std::min(TW, width - bx);
+            for (unsigned y = 0; y < rows; ++y, out += std::size_t{width} * 4)
+                for (unsigned x = 0; x < cols; ++x) {
+                    const Color c = texel(tile, y * TW + x, x, y);
+                    std::memcpy(out + x * 4, c.data(), 4);
+                }
+        }
+    }
+}
+template<TextureFormat Format, unsigned TW, unsigned TH, unsigned TB> void decode_direct(TextureLevel& level, const std::uint8_t* source) {
+    decode_level<TW, TH, TB>(level, source, [](const std::uint8_t* tile, unsigned n, unsigned, unsigned) {
+        return direct_color(Format, tile, n);
+    });
+}
+void decode_cmpr(TextureLevel& level, const std::uint8_t* source, TextureCmprModel model) {
+    const std::uint8_t* cached = nullptr;
+    std::array<std::array<Color, 4>, 4> colors{};
+    decode_level<8, 8, 32>(level, source, [&](const std::uint8_t* tile, unsigned, unsigned x, unsigned y) {
+        if (tile != cached) {
+            cached = tile;
+            for (unsigned b = 0; b < 4; ++b)
+                for (unsigned s = 0; s < 4; ++s) colors[b][s] = cmpr_color(tile + b * 8, s, model);
+        }
+        const auto* block = tile + ((y / 4) * 2 + x / 4) * 8;
+        return colors[(y / 4) * 2 + x / 4][(block[4 + y % 4] >> (6 - 2 * (x % 4))) & 3];
+    });
+}
+template<TextureFormat Format, unsigned TW, unsigned TH> void decode_indexed(TextureLevel& level, const std::uint8_t* source,
+                                                                             const std::vector<Color>& colors) {
+    decode_level<TW, TH, 32>(level, source, [&](const std::uint8_t* tile, unsigned n, unsigned, unsigned) {
+        return colors[palette_index(Format, tile, n)];
+    });
 }
 TextureResult failure(TextureError code, const char* message) { return {code, message, {}}; }
 bool add_budget(std::size_t& amount, std::size_t add, std::size_t limit) {
@@ -329,20 +377,31 @@ TextureResult capture_texture(const State& state, std::uint8_t map, MemoryReader
         }
         ++c.stats.misses;
     }
+    std::vector<Color> colors;
+    if (indexed(d.format)) {
+        colors.resize(d.format == TextureFormat::ci4 ? 16 : d.format == TextureFormat::ci8 ? 256 : 16384);
+        for (const auto& chunk : out->palette_)
+            for (unsigned i = 0; i < 16; ++i)
+                colors[chunk.first_index + i] = palette_color(d.palette_format, chunk.bytes.data() + i * 2);
+    }
     auto levels=std::make_shared<std::vector<TextureLevel>>(count);
     for (std::size_t i = 0; i < count; ++i) {
         auto& level = (*levels)[i];
         level = std::move(layout[i]);
         level.rgba.resize(std::size_t{level.width} * level.height * 4);
-        walk(level, tile, source.data, [&](const std::uint8_t* p, unsigned n, unsigned x, unsigned y, std::size_t dest) {
-            Color color;
-            if (indexed(d.format)) {
-                const unsigned index = palette_index(d.format, p, n);
-                const auto& chunk = out->palette_[chunk_slots[index / 16]];
-                color = palette_color(d.palette_format, chunk.bytes.data() + (index % 16) * 2);
-            } else color = direct_color(d.format, p, n, x, y, model);
-            std::copy(color.begin(), color.end(), level.rgba.begin() + static_cast<std::ptrdiff_t>(dest));
-        });
+        switch (d.format) {
+        case TextureFormat::i4: decode_direct<TextureFormat::i4, 8, 8, 32>(level, source.data); break;
+        case TextureFormat::i8: decode_direct<TextureFormat::i8, 8, 4, 32>(level, source.data); break;
+        case TextureFormat::ia4: decode_direct<TextureFormat::ia4, 8, 4, 32>(level, source.data); break;
+        case TextureFormat::ia8: decode_direct<TextureFormat::ia8, 4, 4, 32>(level, source.data); break;
+        case TextureFormat::rgb565: decode_direct<TextureFormat::rgb565, 4, 4, 32>(level, source.data); break;
+        case TextureFormat::rgb5a3: decode_direct<TextureFormat::rgb5a3, 4, 4, 32>(level, source.data); break;
+        case TextureFormat::rgba8: decode_direct<TextureFormat::rgba8, 4, 4, 64>(level, source.data); break;
+        case TextureFormat::cmpr: decode_cmpr(level, source.data, model); break;
+        case TextureFormat::ci4: decode_indexed<TextureFormat::ci4, 8, 8>(level, source.data, colors); break;
+        case TextureFormat::ci8: decode_indexed<TextureFormat::ci8, 8, 4>(level, source.data, colors); break;
+        case TextureFormat::ci14x2: decode_indexed<TextureFormat::ci14x2, 4, 4>(level, source.data, colors); break;
+        }
     }
     out->levels_=levels;
     if (cache) {
