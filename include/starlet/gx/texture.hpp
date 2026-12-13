@@ -145,6 +145,12 @@ TextureResult describe_texture(const State&, std::uint8_t map, TextureCmprModel,
 std::array<std::uint8_t, 4> decode_palette_entry(TexturePaletteFormat, const std::uint8_t* entry);
 // Tiled source bytes of the first levels mip levels, as capture_texture reads them.
 std::size_t texture_source_bytes(const TextureDescriptor&, unsigned levels);
+// Texels across and down one tile of a format, and its source bytes; false for reserved formats.
+bool texture_tile(TextureFormat, unsigned& width, unsigned& height, unsigned& bytes);
+// RGBA8 of base-level rows [y, y + height) of a non-indexed texture, as capture_texture decodes them,
+// from the base level's source bytes; y is a whole number of tiles. False for indexed or reserved formats.
+bool decode_texture_rows(const TextureDescriptor&, TextureCmprModel, const std::uint8_t* source, unsigned y,
+                         unsigned height, std::vector<std::uint8_t>& rgba);
 TextureResult capture_texture(const State&, std::uint8_t map, MemoryReader&,
                               TextureCmprModel = TextureCmprModel::reject_unverified,
                               TextureLimits = {}, TextureCache* = nullptr);

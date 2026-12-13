@@ -289,6 +289,8 @@ struct GlesDirect::Impl {
         // Source write generation at the last content check; see Geometry for the policy.
         std::uint64_t generation = 0;
         bool volatile_data = false;
+        // Source bytes of a large texture that has changed, as last decoded; see update_rows.
+        std::vector<std::uint8_t> shadow;
     };
     struct Run { StreamFormat format; std::uint32_t base = 0, vertices = 0; };
     // Converted indexed geometry resident in its own GL buffers; only the FIFO
@@ -1445,6 +1447,48 @@ struct GlesDirect::Impl {
         auto generation_of = [&](const Texture& t) {
             return t.pointer ? memory.source_identity(t.pointer, t.source_bytes).generation : 0;
         };
+        // A large single-level texture that changes is decoded from a copy of its source bytes into its GL
+        // texture, and later changes only in the tile rows that differ from the copy. Not while the open segment
+        // samples it: the write runs before the segment's draws, so decode replaces the texture instead.
+        auto update_rows = [&](Texture& t, std::uint64_t hash) {
+            if (t.key.levels != 1 || t.source_bytes < (256u << 10) || palette_bytes(d.format)) return false;
+            const ByteView now = t.segment == segment ? ByteView{} : memory.view(d.address, t.source_bytes);
+            unsigned tile_width = 0, tile_height = 0, tile_bytes = 0;
+            if (!now.data || now.size != t.source_bytes || !texture_tile(d.format, tile_width, tile_height, tile_bytes)) {
+                t.shadow.clear();
+                return false;
+            }
+            const std::size_t row_bytes = std::size_t{(d.width + tile_width - 1u) / tile_width} * tile_bytes;
+            std::size_t first = 0, last = now.size - row_bytes;
+            if (t.shadow.size() == now.size) {
+                first = now.size; last = 0;
+                for (std::size_t at = 0; at < now.size; at += row_bytes)
+                    if (std::memcmp(t.shadow.data() + at, now.data + at, row_bytes)) { first = std::min(first, at); last = at; }
+            } else t.shadow.resize(now.size);
+            if (first <= last) {
+                std::memcpy(t.shadow.data() + first, now.data + first, last + row_bytes - first);
+                const unsigned y = static_cast<unsigned>(first / row_bytes) * tile_height;
+                const unsigned height = static_cast<unsigned>((last - first) / row_bytes + 1) * tile_height;
+                std::vector<std::uint8_t> rgba;
+                if (!decode_texture_rows(d, cmpr, t.shadow.data(), y, height, rgba)) {
+                    t.shadow.clear();
+                    return false;
+                }
+                const auto rows = static_cast<GLsizei>(rgba.size() / 4 / d.width);
+                pending.push_back([name = t.name, y, width = GLsizei(d.width), rows, rgba = std::move(rgba)] {
+                    sync_stats::Task timed("seg: texture rows");
+                    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, name);
+                    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+                    glPixelStorei(GL_UNPACK_ALIGNMENT, 1); glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+                    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0); glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, static_cast<GLint>(y), width, rows, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+                });
+                ++stats.texture_row_updates;
+                stats.texture_row_texels += std::size_t{d.width} * static_cast<std::size_t>(rows);
+            }
+            t.content = hash;
+            return true;
+        };
         auto decode = [&](Texture& t) {
             const auto captured = capture_texture(state, static_cast<std::uint8_t>(map), memory, cmpr, {}, nullptr);
             if (!captured) throw std::runtime_error(captured.message);
@@ -1458,10 +1502,11 @@ struct GlesDirect::Impl {
                                   ((frame + (entry->key_hash & 15)) & 15) == 0;
                 if (full) {
                     ++stats.texture_validations;
-                    if (content(*entry) != entry->content) {
+                    const auto hash = content(*entry);
+                    if (hash != entry->content) {
                         ++stats.texture_mutations;
                         if (generation && generation == entry->generation) entry->volatile_data = true;
-                        decode(*entry);
+                        if (!update_rows(*entry, hash)) decode(*entry);
                     }
                     entry->generation = generation_of(*entry);
                 }

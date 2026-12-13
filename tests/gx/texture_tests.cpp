@@ -317,9 +317,37 @@ void host_extents() {
     try { t.decoder.set_texture_extent(0,{9000,16}); } catch(const std::invalid_argument&) { rejected=true; }
     check(rejected,"extents stop at 8192");
 }
+// Rows decoded on their own match the same rows of a whole capture, at any tile row and at a partial bottom tile.
+void row_decode() {
+    unsigned state=7;
+    for(unsigned f:{0u,1u,2u,3u,4u,5u,6u,14u}) {
+        Test t;
+        t.setup(f,37,29);
+        t.memory.image.resize(8192);
+        for(auto& b:t.memory.image){state=state*1103515245u+12345u;b=static_cast<std::uint8_t>(state>>16);}
+        const auto model=TextureCmprModel::gx_candidate_v1;
+        auto r=t.capture(0,{},model);ok(r);
+        TextureDescriptor d;ok(describe_texture(t.decoder.state(),0,model,{},d));
+        unsigned tw=0,th=0,tb=0;check(texture_tile(d.format,tw,th,tb),"tile footprint");
+        const auto& whole=r.snapshot->levels()[0].rgba;
+        for(unsigned y=0;y<d.height;y+=th) for(unsigned height:{th,2*th,29u}) {
+            std::vector<std::uint8_t> rgba;
+            check(decode_texture_rows(d,model,t.memory.image.data(),y,height,rgba),"row decode");
+            const unsigned rows=std::min(height,d.height-y);
+            check(rgba.size()==std::size_t{37}*rows*4,"row decode size");
+            check(std::equal(rgba.begin(),rgba.end(),whole.begin()+std::ptrdiff_t{37}*y*4),"rows match the capture");
+        }
+        std::vector<std::uint8_t> rgba;
+        check(!decode_texture_rows(d,model,t.memory.image.data(),1,th,rgba),"rows start on a tile");
+    }
+    Test t;t.setup(8,8,8);
+    TextureDescriptor d;ok(describe_texture(t.decoder.state(),0,TextureCmprModel::reject_unverified,{},d));
+    std::vector<std::uint8_t> rgba,source(32);
+    check(!decode_texture_rows(d,TextureCmprModel::reject_unverified,source.data(),0,8,rgba),"indexed formats need their palette");
+}
 int main() {
     static_assert(std::is_same_v<decltype(TextureResult{}.snapshot),std::shared_ptr<const TextureSnapshot>>);
-    try { content_cache(false);content_cache(true);cache_across_maps_and_eviction();direct_formats();tiling_and_padding();palettes();mipmaps_and_samplers();sampler_boundaries();compression();failures_and_ownership();host_extents(); }
+    try { content_cache(false);content_cache(true);cache_across_maps_and_eviction();direct_formats();tiling_and_padding();palettes();mipmaps_and_samplers();sampler_boundaries();compression();failures_and_ownership();host_extents();row_decode(); }
     catch(const std::exception& e){std::cerr<<"GX texture test failed: "<<e.what()<<'\n';return 1;}
     std::cout<<"GX texture formats, tiling, mipmaps, palettes, sampler, ownership and limits passed\n";
     return 0;

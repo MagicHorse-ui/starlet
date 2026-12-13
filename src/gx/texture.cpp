@@ -144,6 +144,22 @@ template<TextureFormat Format, unsigned TW, unsigned TH> void decode_indexed(Tex
         return colors[palette_index(Format, tile, n)];
     });
 }
+void decode_into(TextureLevel& level, TextureFormat format, const std::uint8_t* source, TextureCmprModel model,
+                 const std::vector<Color>& colors) {
+    switch (format) {
+    case TextureFormat::i4: decode_direct<TextureFormat::i4, 8, 8, 32>(level, source); break;
+    case TextureFormat::i8: decode_direct<TextureFormat::i8, 8, 4, 32>(level, source); break;
+    case TextureFormat::ia4: decode_direct<TextureFormat::ia4, 8, 4, 32>(level, source); break;
+    case TextureFormat::ia8: decode_direct<TextureFormat::ia8, 4, 4, 32>(level, source); break;
+    case TextureFormat::rgb565: decode_direct<TextureFormat::rgb565, 4, 4, 32>(level, source); break;
+    case TextureFormat::rgb5a3: decode_direct<TextureFormat::rgb5a3, 4, 4, 32>(level, source); break;
+    case TextureFormat::rgba8: decode_direct<TextureFormat::rgba8, 4, 4, 64>(level, source); break;
+    case TextureFormat::cmpr: decode_cmpr(level, source, model); break;
+    case TextureFormat::ci4: decode_indexed<TextureFormat::ci4, 8, 8>(level, source, colors); break;
+    case TextureFormat::ci8: decode_indexed<TextureFormat::ci8, 8, 4>(level, source, colors); break;
+    case TextureFormat::ci14x2: decode_indexed<TextureFormat::ci14x2, 4, 4>(level, source, colors); break;
+    }
+}
 TextureResult failure(TextureError code, const char* message) { return {code, message, {}}; }
 bool add_budget(std::size_t& amount, std::size_t add, std::size_t limit) {
     if (amount > limit || add > limit - amount) return false;
@@ -292,6 +308,26 @@ std::size_t texture_source_bytes(const TextureDescriptor& d, unsigned levels) {
     return bytes;
 }
 
+bool texture_tile(TextureFormat format, unsigned& width, unsigned& height, unsigned& bytes) {
+    Tile tile{};
+    if (!tile_for(format, tile)) return false;
+    width = tile.width; height = tile.height; bytes = tile.bytes;
+    return true;
+}
+bool decode_texture_rows(const TextureDescriptor& d, TextureCmprModel model, const std::uint8_t* source, unsigned y,
+                         unsigned height, std::vector<std::uint8_t>& rgba) {
+    Tile tile{};
+    if (indexed(d.format) || !tile_for(d.format, tile) || y % tile.height || y >= d.height) return false;
+    TextureLevel level;
+    level.width = d.width;
+    level.height = static_cast<std::uint16_t>(std::min(height, d.height - y));
+    level.source_offset = std::size_t{y / tile.height} * ((d.width + tile.width - 1) / tile.width) * tile.bytes;
+    level.rgba.swap(rgba);
+    level.rgba.resize(std::size_t{level.width} * level.height * 4);
+    decode_into(level, d.format, source, model, {});
+    rgba.swap(level.rgba);
+    return true;
+}
 TextureResult capture_texture(const State& state, std::uint8_t map, MemoryReader& memory,
                               TextureCmprModel model, TextureLimits limits, TextureCache* cache) {
     TextureDescriptor d;
@@ -389,19 +425,7 @@ TextureResult capture_texture(const State& state, std::uint8_t map, MemoryReader
         auto& level = (*levels)[i];
         level = std::move(layout[i]);
         level.rgba.resize(std::size_t{level.width} * level.height * 4);
-        switch (d.format) {
-        case TextureFormat::i4: decode_direct<TextureFormat::i4, 8, 8, 32>(level, source.data); break;
-        case TextureFormat::i8: decode_direct<TextureFormat::i8, 8, 4, 32>(level, source.data); break;
-        case TextureFormat::ia4: decode_direct<TextureFormat::ia4, 8, 4, 32>(level, source.data); break;
-        case TextureFormat::ia8: decode_direct<TextureFormat::ia8, 4, 4, 32>(level, source.data); break;
-        case TextureFormat::rgb565: decode_direct<TextureFormat::rgb565, 4, 4, 32>(level, source.data); break;
-        case TextureFormat::rgb5a3: decode_direct<TextureFormat::rgb5a3, 4, 4, 32>(level, source.data); break;
-        case TextureFormat::rgba8: decode_direct<TextureFormat::rgba8, 4, 4, 64>(level, source.data); break;
-        case TextureFormat::cmpr: decode_cmpr(level, source.data, model); break;
-        case TextureFormat::ci4: decode_indexed<TextureFormat::ci4, 8, 8>(level, source.data, colors); break;
-        case TextureFormat::ci8: decode_indexed<TextureFormat::ci8, 8, 4>(level, source.data, colors); break;
-        case TextureFormat::ci14x2: decode_indexed<TextureFormat::ci14x2, 4, 4>(level, source.data, colors); break;
-        }
+        decode_into(level, d.format, source.data, model, colors);
     }
     out->levels_=levels;
     if (cache) {

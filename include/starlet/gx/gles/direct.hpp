@@ -125,6 +125,8 @@ struct GlesDirectStats {
     // buffer data handed to the GL thread.
     std::uint64_t uniform_blocks = 0, shared_blocks = 0, uniform_bytes = 0;
     std::uint64_t texture_uploads = 0, texture_validations = 0, texture_hash_bytes = 0, texture_mutations = 0;
+    // Mutated textures updated in place from their changed rows, and those rows' texels.
+    std::uint64_t texture_row_updates = 0, texture_row_texels = 0;
     std::size_t texture_bytes = 0, textures = 0, programs = 0;
     // Time the GL thread spent compiling, linking or loading programs.
     std::uint64_t program_link_us = 0;
