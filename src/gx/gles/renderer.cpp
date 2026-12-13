@@ -1858,13 +1858,17 @@ void main(){
         store_uncovered(c, pixels);
         gl_check("resident texture-copy materialization");
     }
-    void bound_frames() {
+    // The wait and the fence both flush on Mali: retire before the window is drawn and fence after the swap,
+    // or the presentation and what the swap callback draws over it become two render passes.
+    void retire_frames() {
         while (frames.size() >= frames_in_flight) {
             sync_stats::Wait blocked("frame-fence (previous frame)");
             if (!retired(frames.front(), GL_SYNC_FLUSH_COMMANDS_BIT, "previous frame"))
                 throw std::runtime_error("GLES previous frame did not retire");
             glDeleteSync(frames.front()); frames.pop_front();
         }
+    }
+    void fence_frame() {
         const auto fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         if (!fence) throw std::runtime_error("GLES frame fence allocation failed");
         frames.push_back(fence);
@@ -2353,11 +2357,13 @@ void GlesRenderer::present(int width, int height) {
     if (width <= 0 || height <= 0) throw std::invalid_argument("invalid drawable extent");
     g.execute([&g, width, height] {
         try {
+            g.retire_frames();
             glDisable(GL_SCISSOR_TEST); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, g.framebuffer); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
             g.blit_efb({0, 0, g.efb_width, g.efb_height}, 0, 0, width, height, GL_NEAREST);
-            g.bound_frames(); gl_check("EFB presentation");
+            gl_check("EFB presentation");
             if (g.swap) { sync_stats::Wait blocked("swap (vsync)"); g.swap(); }
+            g.fence_frame();
         } catch (...) { g.failed = true; throw; }
     }, false);
     if (g.direct) g.direct->next_frame();
@@ -2706,6 +2712,7 @@ void GlesRenderer::Impl::present_gl(const FramebufferView& f, int width, int hei
     const int w = int(std::min<long>(width, height * across / down)), h = int(w * down / across),
               left = (width - w) / 2, bottom = (height - h) / 2;
     try {
+        g.retire_frames();
         g.fullscreen_state();
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glClearColor(0, 0, 0, 1);
@@ -2740,10 +2747,10 @@ void GlesRenderer::Impl::present_gl(const FramebufferView& f, int width, int hei
             glUniform4i(resident_rgb ? g.present_rgb_destination : g.present_destination, left, bottom, w, h);
             glDrawArrays(GL_TRIANGLES, 0, 3);
         }
-        g.bound_frames();
         gl_check("native VI YUYV presentation");
         ++g.stats.presentations;
         if (g.swap) { sync_stats::Wait blocked("swap (vsync)"); g.swap(); }
+        g.fence_frame();
         sync_stats::presented();
     } catch (...) {
         g.failed = true;
@@ -3025,7 +3032,7 @@ void GlesRenderer::end_frame() {
         g.require_ready();
     }
     g.execute([&g] {
-        try { g.bound_frames(); gl_check("GLES frame end"); } catch (...) { g.failed = true; throw; }
+        try { g.retire_frames(); g.fence_frame(); gl_check("GLES frame end"); } catch (...) { g.failed = true; throw; }
     }, false);
     if (g.direct) g.direct->next_frame();
 }

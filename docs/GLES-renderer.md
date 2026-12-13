@@ -38,8 +38,10 @@ The renderer leaves GL state changed after its tasks; the host invalidates its o
 
 ### Frames in flight
 
-A previous-frame fence is retired at presentation. The frontend must present regularly and bound the work it
-submits per frame. `set_frames_in_flight(2)` retires the fence of the frame two presentations back, so the GL
+A previous-frame fence is retired at presentation, before the window is drawn, and the new fence is placed after
+the swap. Both flush, and a flush between the presentation and what the swap callback draws over it splits them
+into two render passes, which a screen capture can catch half done. The frontend must present regularly and
+bound the work it submits per frame. `set_frames_in_flight(2)` retires the fence of the frame two presentations back, so the GL
 thread queues a second frame before the GPU finishes the first (one frame more latency). Peeks, readbacks and
 materialized copies still wait for all work before them.
 
