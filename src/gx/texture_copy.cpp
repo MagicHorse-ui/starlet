@@ -36,6 +36,12 @@ std::size_t texture_copy_bytes(const TextureCopy& p) {
     const auto rows = copy_tile_rows(p.format);
     return std::size_t((height+rows-1)/rows-1)*p.stride+std::size_t((width+tile_width-1)/tile_width)*tile_bytes;
 }
+TextureCopyRows texture_copy_rows(const TextureCopy& p) {
+    texture_copy_bytes(p); // Rejects an invalid plan.
+    const auto tile_width = copy_tile_width(p.format), rows = copy_tile_rows(p.format);
+    const auto bytes = std::size_t((p.destination_width()+tile_width-1)/tile_width)*(p.format == 6 ? 64u : 32u);
+    return {std::size_t((p.destination_height()+int(rows)-1)/int(rows)), bytes, p.stride};
+}
 TextureCopy plan_texture_copy(const State& state, TextureCopyRegisters r, bool clear) {
     constexpr std::uint32_t allowed = 3u | 0x78u | 0x200u | 0x800u | 0x18000u | 0xff000000u;
     const auto id = r.command >> 24;

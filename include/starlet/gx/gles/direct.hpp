@@ -5,6 +5,7 @@
 #include "starlet/gx/direct.hpp"
 #include "starlet/gx/texture_copy.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <functional>
@@ -88,6 +89,8 @@ struct GlesResidentCopy {
     // Sorted, disjoint byte ranges [first, second) from destination that newer copies
     // replaced: the copy neither owns nor writes them.
     std::vector<std::pair<std::size_t, std::size_t>> covered;
+    // The tile rows the copy writes (texture_copy_rows); none means all its bytes.
+    TextureCopyRows rows;
     void write_stamps() const;
     // Whether the destination's 32-byte block still holds its stamp.
     bool stamped(std::size_t block) const;
@@ -96,9 +99,31 @@ struct GlesResidentCopy {
     bool intact() const;
     // Whether [begin, end) from destination is covered.
     bool covers(std::size_t begin, std::size_t end) const;
-    // Adds [begin, end) from destination to the covered ranges; true once they span the copy.
+    // Adds [begin, end) from destination to the covered ranges; true once they span the bytes
+    // the copy writes.
     bool cover(std::size_t begin, std::size_t end);
+    // Whether the copy writes a byte of [begin, end) from destination that is not covered.
+    bool owns(std::size_t begin, std::size_t end) const;
+    // Calls f(begin, end) for each range of bytes the copy writes and no newer copy covers,
+    // in order, until f returns false; returns false then.
+    template<class F> bool each_owned(F f) const;
 };
+template<class F> bool GlesResidentCopy::each_owned(F f) const {
+    const bool contiguous = !rows.count || rows.bytes >= rows.stride;
+    const std::size_t count = contiguous ? 1 : rows.count;
+    for (std::size_t row = 0; row < count; ++row) {
+        std::size_t from = contiguous ? 0 : row * rows.stride;
+        const std::size_t to = contiguous ? bytes : std::min(bytes, from + rows.bytes);
+        for (const auto& r : covered) {
+            if (r.second <= from) continue;
+            if (r.first >= to) break;
+            if (from < r.first && !f(from, r.first)) return false;
+            from = std::max(from, r.second);
+        }
+        if (from < to && !f(from, to)) return false;
+    }
+    return true;
+}
 struct GlesDirectStats {
     std::uint64_t draws = 0, zero_area = 0, submissions = 0, segments = 0, vertex_bytes = 0;
     std::uint64_t resident_copies = 0, resident_hits = 0, materialized = 0;

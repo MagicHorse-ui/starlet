@@ -42,8 +42,16 @@ template<class F> bool sampled_blocks(std::size_t blocks, F f) {
     return !blocks || f(blocks - 1);
 }
 } // namespace
+namespace {
+// The stamp blocks of a copy's tile rows: block i of them is f's argument's block number.
+template<class F> bool stamp_blocks(const GlesResidentCopy& c, F f) {
+    if (!c.rows.count || c.rows.bytes >= c.rows.stride) return sampled_blocks(c.bytes / 32, f);
+    const auto per_row = c.rows.bytes / 32, stride = c.rows.stride / 32;
+    return sampled_blocks(c.rows.count * per_row, [&](std::size_t i) { return f(i / per_row * stride + i % per_row); });
+}
+} // namespace
 void GlesResidentCopy::write_stamps() const {
-    sampled_blocks(bytes / 32, [this](std::size_t block) {
+    stamp_blocks(*this, [this](std::size_t block) {
         const auto word = stamp_word(stamp, block);
         std::memcpy(destination + block * 32, &word, sizeof word);
         return true;
@@ -54,15 +62,9 @@ bool GlesResidentCopy::stamped(std::size_t block) const {
     return std::memcmp(destination + block * 32, &word, sizeof word) == 0;
 }
 bool GlesResidentCopy::intact() const {
-    if (expected) {
-        std::size_t from = 0;
-        for (const auto& r : covered) {
-            if (from < r.first && std::memcmp(destination + from, expected->data() + from, r.first - from) != 0) return false;
-            from = std::max(from, r.second);
-        }
-        return from >= bytes || std::memcmp(destination + from, expected->data() + from, bytes - from) == 0;
-    }
-    return !stamp || sampled_blocks(bytes / 32, [this](std::size_t block) {
+    if (expected)
+        return each_owned([this](std::size_t from, std::size_t to) { return std::memcmp(destination + from, expected->data() + from, to - from) == 0; });
+    return !stamp || stamp_blocks(*this, [this](std::size_t block) {
         return covers(block * 32, block * 32 + 32) || stamped(block);
     });
 }
@@ -79,7 +81,10 @@ bool GlesResidentCopy::cover(std::size_t begin, std::size_t end) {
         it = covered.erase(it);
     }
     covered.insert(it, {begin, end});
-    return covered.size() == 1 && covered[0].first == 0 && covered[0].second >= bytes;
+    return each_owned([](std::size_t, std::size_t) { return false; });
+}
+bool GlesResidentCopy::owns(std::size_t begin, std::size_t end) const {
+    return !each_owned([begin, end](std::size_t from, std::size_t to) { return !(from < end && begin < to); });
 }
 namespace {
 // The array still holds its numbers in the encoding a span was converted from.
@@ -595,10 +600,12 @@ struct GlesDirect::Impl {
     std::unordered_multimap<std::uint64_t, Texture*> texture_index;
     std::vector<std::pair<std::uint32_t, GLuint>> samplers;
     std::map<std::uint32_t, GlesResidentCopy> copies;
-    // Older copies that newer ones partly replaced, oldest first; their uncovered bytes
-    // are disjoint from each other and from every copy in copies.
+    // Older copies whose bytes newer ones overlap, oldest first. The bytes each writes and no
+    // newer copy covers are disjoint from each other's and from those of every copy in copies.
     std::vector<GlesResidentCopy> shadowed;
     std::uint64_t stamps = 0;
+    // The most bytes a copy in copies spans: copies starting this far before an address can reach it.
+    std::size_t widest = 0;
     // The bytes copies and shadowed hold, as [begin, end) addresses, for resident_in on other
     // threads: each copy's destination and each shadowed copy's uncovered ranges. Up to
     // inline_ranges of them are also kept in atomics under a sequence count (odd while being
@@ -1528,15 +1535,14 @@ struct GlesDirect::Impl {
     }
     std::vector<std::map<std::uint32_t, GlesResidentCopy>::iterator> overlapping(std::uint32_t begin, std::size_t bytes) {
         std::vector<std::map<std::uint32_t, GlesResidentCopy>::iterator> found;
-        auto it = copies.upper_bound(begin);
-        if (it != copies.begin()) --it;
+        auto it = copies.lower_bound(begin > widest ? std::uint32_t(begin - widest) : 0u);
         for (; it != copies.end() && it->first < std::uint64_t{begin} + bytes; ++it)
             if (std::uint64_t{it->first} + it->second.bytes > begin) found.push_back(it);
         return found;
     }
     static bool owns_any(const GlesResidentCopy& c, std::uint32_t begin, std::size_t bytes) {
         const auto from = std::max<std::uint64_t>(begin, c.token), to = std::min<std::uint64_t>(std::uint64_t{begin} + bytes, std::uint64_t{c.token} + c.bytes);
-        return from < to && !c.covers(std::size_t(from - c.token), std::size_t(to - c.token));
+        return from < to && c.owns(std::size_t(from - c.token), std::size_t(to - c.token));
     }
     void materialize(const GlesResidentCopy& c) {
         target.materialize(c);
@@ -1591,6 +1597,7 @@ struct GlesDirect::Impl {
     GLuint resident(const State& state, const TextureDescriptor& d, unsigned levels, MemoryReader& memory, std::uint64_t palette_hash) {
         const auto bytes = texture_source_bytes(d, levels);
         auto found = overlapping(d.address, bytes);
+        found.erase(std::remove_if(found.begin(), found.end(), [&](auto it) { return !owns_any(it->second, d.address, bytes); }), found.end());
         bool older = false;
         for (auto it = shadowed.begin(); it != shadowed.end();) {
             if (!owns_any(*it, d.address, bytes)) { ++it; continue; }
@@ -1680,20 +1687,20 @@ struct GlesDirect::Impl {
         for (const auto& r : published) if (begin < r.second && r.first < end) return true;
         return false;
     }
-    // The bytes [from, to) of c that [begin, begin + size) reaches; false when it reaches none.
+    // The bytes [from, to) of c that [begin, begin + size) reaches; false when it reaches none c owns.
     static bool reached(const GlesResidentCopy& c, std::uintptr_t begin, std::size_t size, std::size_t& from, std::size_t& to) {
         const auto destination = reinterpret_cast<std::uintptr_t>(c.destination);
         const auto first = std::max(begin, destination), last = std::min(begin + size, destination + c.bytes);
         if (first >= last) return false;
         from = first - destination; to = last - destination;
-        return true;
+        return c.owns(from, to);
     }
     void before_read(std::uintptr_t begin, std::size_t size) {
         ++stats.dma_settled;
         bool changed = false;
         std::size_t from = 0, to = 0;
         for (auto it = shadowed.begin(); it != shadowed.end();) {
-            if (!reached(*it, begin, size, from, to) || it->covers(from, to)) { ++it; continue; }
+            if (!reached(*it, begin, size, from, to)) { ++it; continue; }
             sync_stats::Context ctx("materialize: dma read");
             materialize(*it); it = shadowed.erase(it); changed = true;
         }
@@ -1711,16 +1718,15 @@ struct GlesDirect::Impl {
         bool changed = false;
         std::size_t from = 0, to = 0;
         for (auto it = shadowed.begin(); it != shadowed.end();) {
-            if (!reached(*it, begin, size, from, to) || it->covers(from, to)) { ++it; continue; }
+            if (!reached(*it, begin, size, from, to)) { ++it; continue; }
             changed = true; ++stats.dma_overwritten;
             if (it->cover(from, to)) { retire_shadowed(*it); it = shadowed.erase(it); } else ++it;
         }
         for (auto it = copies.begin(); it != copies.end();) {
             if (!reached(it->second, begin, size, from, to)) { ++it; continue; }
             changed = true; ++stats.dma_overwritten;
-            if (from == 0 && to == it->second.bytes) { retire_target(it->second); it = copies.erase(it); continue; }
+            if (it->second.cover(from, to)) { retire_target(it->second); it = copies.erase(it); continue; }
             drop_crops(it->first);
-            it->second.cover(from, to);
             shadowed.push_back(std::move(it->second));
             it = copies.erase(it);
         }
@@ -1931,23 +1937,38 @@ struct GlesDirect::Impl {
     GlesDirect::ResidentTarget resident_copy(const TextureCopy& p, std::uint32_t token, std::uint8_t* destination, std::size_t capacity,
                                              std::uint64_t write_back, bool landed) {
         const auto bytes = texture_copy_bytes(p);
-        // Overlapped copies keep the bytes outside this one on the GPU until a lookup needs them.
+        const auto rows = texture_copy_rows(p);
+        const bool contiguous = rows.bytes >= rows.stride;
+        // f(from, to) for the bytes of c each tile row of this copy writes over, until f returns true.
+        const auto meets = [&](const GlesResidentCopy& c, auto f) {
+            for (std::size_t row = 0; row < (contiguous ? 1 : rows.count); ++row) {
+                const std::uint64_t begin = std::uint64_t{token} + (contiguous ? 0 : row * rows.stride);
+                const std::uint64_t end = contiguous ? std::uint64_t{token} + bytes : std::min<std::uint64_t>(begin + rows.bytes, std::uint64_t{token} + bytes);
+                const auto from = std::max<std::uint64_t>(begin, c.token), to = std::min<std::uint64_t>(end, std::uint64_t{c.token} + c.bytes);
+                if (from < to && f(std::size_t(from - c.token), std::size_t(to - c.token))) return true;
+            }
+            return false;
+        };
+        // Copies this one writes over keep their other bytes on the GPU until a lookup needs them.
+        // Cells of one atlas interleave their tile rows without meeting and stay as they are.
         for (auto it : overlapping(token, bytes)) {
+            const auto& c = it->second;
+            if (it->first != token && !meets(c, [&](std::size_t from, std::size_t to) { return c.owns(from, to); })) continue;
             drop_crops(it->first);
             shadowed.push_back(std::move(it->second));
             copies.erase(it);
         }
-        const std::uint64_t end = std::uint64_t{token} + bytes;
         for (auto it = shadowed.begin(); it != shadowed.end();) {
-            const auto from = std::max<std::uint64_t>(token, it->token), to = std::min<std::uint64_t>(end, std::uint64_t{it->token} + it->bytes);
-            if (from >= to || !it->cover(std::size_t(from - it->token), std::size_t(to - it->token))) { ++it; continue; }
+            if (!meets(*it, [&](std::size_t from, std::size_t to) { return it->cover(from, to); })) { ++it; continue; }
             retire_shadowed(*it); it = shadowed.erase(it);
         }
         // Bounds the GPU memory older copies hold.
         while (shadowed.size() > 8) { sync_stats::Context ctx("materialize: shadow limit"); materialize(shadowed.front()); shadowed.erase(shadowed.begin()); }
         const auto t = target_of(p.destination_width(), p.destination_height());
+        widest = std::max(widest, bytes);
         auto& entry = copies[token];
         entry = {token, bytes, t.texture, t.framebuffer, p, destination, capacity};
+        entry.rows = rows;
         if (write_back || landed) {
             entry.write_back = write_back;
             entry.expected = std::make_shared<const std::vector<std::uint8_t>>(destination, destination + bytes);
@@ -1991,12 +2012,7 @@ struct GlesDirect::Impl {
         if (!c || c->landed || !c->intact() || (encoded && texels.size() != c->bytes)) return false;
         // Newer copies own the covered ranges: their bytes stay.
         if (encoded) {
-            std::size_t from = 0;
-            for (const auto& r : c->covered) {
-                if (from < r.first) std::memcpy(c->destination + from, texels.data() + from, r.first - from);
-                from = std::max(from, r.second);
-            }
-            if (from < c->bytes) std::memcpy(c->destination + from, texels.data() + from, c->bytes - from);
+            c->each_owned([&](std::size_t from, std::size_t to) { std::memcpy(c->destination + from, texels.data() + from, to - from); return true; });
         } else {
             std::vector<std::uint8_t> kept;
             for (const auto& r : c->covered) kept.insert(kept.end(), c->destination + r.first, c->destination + r.second);

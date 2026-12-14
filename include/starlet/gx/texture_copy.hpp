@@ -33,6 +33,10 @@ struct TextureCopy {
 };
 TextureCopy plan_texture_copy(const State&, TextureCopyRegisters, bool clear);
 std::size_t texture_copy_bytes(const TextureCopy&);
+// The bytes a copy writes: count tile rows of bytes each, stride apart. A copy narrower than
+// its stride leaves the bytes between its rows to whatever else the stride lays out there.
+struct TextureCopyRows { std::size_t count = 0, bytes = 0, stride = 0; };
+TextureCopyRows texture_copy_rows(const TextureCopy&);
 // Input is the copied rectangle's RGBA8 pixels, with bottom-to-top rows.
 // Output is canonical GX tiled storage. Tile-row padding is preserved.
 void encode_texture_copy(const TextureCopy&, ByteView rgba, std::uint8_t*, std::size_t capacity);

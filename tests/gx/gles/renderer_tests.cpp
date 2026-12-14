@@ -972,6 +972,23 @@ void resident_copy_extension() {
 }
 // A downsample chain into memory holding an earlier copy: each copy replaces the start
 // of the previous one, whose remaining bytes stay on the GPU until a lookup needs them.
+// An I8 atlas 32x8 at 0x8000 (128-byte tile rows) and two cells whose tile rows interleave.
+void strided_resident_copies() {
+    Fixture f; f.memory.bytes.resize(256,0xa5);
+    const auto cell=[](int width){TextureCopy p; p.width=width; p.height=8; p.format=1; p.luminance=true; p.stride=128; return p;};
+    const auto lookup=[&](GlesRenderer& r,std::uint32_t image){f.bp(0x8b,image);r.draw_direct(f.decoder.state(),f.command(),f.memory);r.wait_until_idle();};
+    const std::uint32_t i8_32x8=31u|(7u<<10)|(1u<<20);
+    GlesLimits limits; limits.direct.stamp_resident_copies=true;
+    GlesRenderer renderer(limits); lookup(renderer,i8_32x8);
+    alignas(32) std::array<std::uint8_t,256> bytes{};
+    renderer.copy_texture_resident(cell(16),bytes.data(),256,0x8000);
+    check(std::all_of(bytes.begin()+64,bytes.begin()+128,[](auto b){return b==0;}) && std::all_of(bytes.begin()+192,bytes.end(),[](auto b){return b==0;}),
+          "stamps stay inside a copy's tile rows");
+    renderer.copy_texture_resident(cell(8),bytes.data()+64,192,0x8000+64);
+    const auto reads=fake::read_pixels;
+    lookup(renderer,i8_32x8);
+    check(renderer.stats().direct.materialized==2 && fake::read_pixels==reads+2,"cells whose tile rows interleave leave each other intact");
+}
 void resident_copy_chain() {
     Fixture f; f.memory.bytes.resize(512,0xa5);
     TextureCopy rgba; rgba.width=16; rgba.height=8; rgba.format=6; rgba.stride=256; // 512 bytes
@@ -3051,7 +3068,7 @@ int main() {
         program_reuse_across_tev_colours();
         program_follows_lod_bias();
         constant_alpha_with_source_alpha_blend();
-        resident_copies(); resident_copy_crops(); resident_copy_palettes(); resident_copy_extension(); resident_copy_chain(); dma_over_resident_copies(); stamped_resident_copies(); written_back_copies(); known_copies();
+        resident_copies(); resident_copy_crops(); resident_copy_palettes(); resident_copy_extension(); strided_resident_copies(); resident_copy_chain(); dma_over_resident_copies(); stamped_resident_copies(); written_back_copies(); known_copies();
         z_texture_clear();
         direct_geometry_cache();
         direct_instancing();
