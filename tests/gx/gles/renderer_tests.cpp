@@ -75,6 +75,7 @@ extern unsigned draws_at_blit;
 extern unsigned clears_at_blit;
 extern std::map<GLuint, std::array<GLint, 4>> swizzles;
 extern GLuint copy_source, copy_texture, array_framebuffer, draw_texture;
+extern std::vector<std::pair<GLuint, std::array<GLint, 4>>> array_draws;
 extern std::array<GLint, 4> copy_rect;
 } // namespace fake
 using namespace starlet::gx;
@@ -987,7 +988,52 @@ void strided_resident_copies() {
     renderer.copy_texture_resident(cell(8),bytes.data()+64,192,0x8000+64);
     const auto reads=fake::read_pixels;
     lookup(renderer,i8_32x8);
-    check(renderer.stats().direct.materialized==2 && fake::read_pixels==reads+2,"cells whose tile rows interleave leave each other intact");
+    const auto s=renderer.stats().direct;
+    check(s.resident_composed==1 && s.materialized==0 && fake::read_pixels==reads,"cells whose tile rows interleave leave each other intact");
+}
+// Cells of an I8 atlas 32x8 at 0x8000 (128-byte tile rows): copies 4 texels tall, width wide,
+// whose tile rows sit stride apart.
+void composed_resident_copies() {
+    Fixture f; f.memory.bytes.resize(256,0xa5);
+    const auto cell=[](int width,int height=4,unsigned stride=128){TextureCopy p; p.width=width; p.height=height; p.format=1; p.luminance=true; p.stride=stride; return p;};
+    const auto lookup=[&](GlesRenderer& r,std::uint32_t image){f.bp(0x8b,image);r.draw_direct(f.decoder.state(),f.command(),f.memory);r.wait_until_idle();};
+    const std::uint32_t i8_32x8=31u|(7u<<10)|(1u<<20);
+    using Box=std::array<GLint,4>;
+    {
+        GlesRenderer renderer; lookup(renderer,i8_32x8);
+        alignas(32) std::array<std::uint8_t,256> bytes{};
+        renderer.copy_texture_resident(cell(8),bytes.data()+96,160,0x8000+96);
+        renderer.copy_texture_resident(cell(16),bytes.data(),256,0x8000);
+        renderer.copy_texture_resident(cell(8),bytes.data()+32,224,0x8000+32);
+        const auto reads=fake::read_pixels;
+        fake::array_draws.clear();
+        lookup(renderer,i8_32x8);
+        auto s=renderer.stats().direct;
+        check(s.resident_composed==1 && s.resident_fallbacks==0 && s.materialized==0 && fake::read_pixels==reads && bytes==std::array<std::uint8_t,256>{},
+              "a lookup over memory and copies partly replacing each other is composed on the GPU");
+        check(fake::array_draws.size()>=4,"the composition draws memory and each copy");
+        const std::vector<std::pair<GLuint,Box>> draws(fake::array_draws.end()-4,fake::array_draws.end());
+        check(draws[0].second==Box{0,0,32,8} && draws[1].second==Box{24,0,8,4} && draws[2].second==Box{0,0,16,4} && draws[3].second==Box{8,0,8,4},
+              "the composition draws memory, then each copy at its texels, oldest first");
+        check(draws[0].first!=draws[1].first && draws[1].first!=draws[2].first && draws[2].first!=draws[3].first,"each part samples its own texture");
+        const auto drawn=fake::array_draws.size();
+        lookup(renderer,i8_32x8);
+        s=renderer.stats().direct;
+        check(s.resident_composed==2 && fake::array_draws.size()==drawn,"an unchanged composition is reused");
+        renderer.copy_texture_resident(cell(8),bytes.data()+64,192,0x8000+64);
+        lookup(renderer,i8_32x8);
+        check(renderer.stats().direct.resident_composed==3 && fake::array_draws.size()>=drawn+5 &&
+              fake::array_draws.back().second==Box{16,0,8,4},"a new copy recomposes, drawn last");
+    }
+    {
+        GlesRenderer renderer; lookup(renderer,i8_32x8);
+        alignas(32) std::array<std::uint8_t,256> bytes{};
+        renderer.copy_texture_resident(cell(16),bytes.data(),256,0x8000);
+        renderer.copy_texture_resident(cell(8,4,256),bytes.data()+32,224,0x8000+32);
+        lookup(renderer,i8_32x8);
+        const auto s=renderer.stats().direct;
+        check(s.resident_composed==0 && s.resident_fallbacks==1 && s.materialized==2,"a copy laid out unlike the lookup falls back to readback");
+    }
 }
 void resident_copy_chain() {
     Fixture f; f.memory.bytes.resize(512,0xa5);
@@ -3068,7 +3114,7 @@ int main() {
         program_reuse_across_tev_colours();
         program_follows_lod_bias();
         constant_alpha_with_source_alpha_blend();
-        resident_copies(); resident_copy_crops(); resident_copy_palettes(); resident_copy_extension(); strided_resident_copies(); resident_copy_chain(); dma_over_resident_copies(); stamped_resident_copies(); written_back_copies(); known_copies();
+        resident_copies(); resident_copy_crops(); resident_copy_palettes(); resident_copy_extension(); strided_resident_copies(); composed_resident_copies(); resident_copy_chain(); dma_over_resident_copies(); stamped_resident_copies(); written_back_copies(); known_copies();
         z_texture_clear();
         direct_geometry_cache();
         direct_instancing();

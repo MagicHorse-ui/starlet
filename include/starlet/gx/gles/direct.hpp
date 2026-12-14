@@ -91,6 +91,10 @@ struct GlesResidentCopy {
     std::vector<std::pair<std::size_t, std::size_t>> covered;
     // The tile rows the copy writes (texture_copy_rows); none means all its bytes.
     TextureCopyRows rows;
+    // Creation order among resident copies.
+    std::uint64_t serial = 0;
+    // A host transfer wrote some of the covered bytes: memory, not a newer copy, holds them.
+    bool written = false;
     void write_stamps() const;
     // Whether the destination's 32-byte block still holds its stamp.
     bool stamped(std::size_t block) const;
@@ -136,6 +140,10 @@ struct GlesDirectStats {
     std::uint64_t resident_crops = 0;
     // CI4/CI8 lookups over a resident I4/I8 copy whose palette was applied on the GPU (counted in resident_hits too).
     std::uint64_t resident_palettes = 0;
+    // Lookups over memory that resident copies partly replace, composed on the GPU from the
+    // memory texture and the copies (counted in resident_hits too), and those that could not be
+    // and materialized the copies instead.
+    std::uint64_t resident_composed = 0, resident_fallbacks = 0;
     std::uint64_t geometry_hits = 0, geometry_misses = 0, geometry_validated_bytes = 0;
     std::uint64_t static_stream_bytes = 0;
     std::uint64_t stream_reuses = 0, stream_updates = 0, stream_verified = 0;

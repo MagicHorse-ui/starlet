@@ -55,6 +55,8 @@ GLuint copy_source = 0, copy_texture = 0, array_framebuffer = 0;
 std::array<GLint, 4> copy_rect{};
 // The texture bound to unit 3 at the last indexed draw.
 GLuint draw_texture = 0;
+// Each glDrawArrays: the texture bound to the active unit and the scissor box then.
+std::vector<std::pair<GLuint, std::array<GLint, 4>>> array_draws;
 std::map<GLuint, GLuint> color_attachments;
 std::map<GLuint, GLuint> depth_attachments;
 unsigned uniform_ranges = 0, read_pixels = 0;
@@ -331,6 +333,7 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices
 }
 void glDrawArrays(GLenum, GLint, GLsizei) {
     ++fake::draws;
+    fake::array_draws.push_back({fake::bound[fake::active], fake::scissor});
     fake::array_framebuffer = fake::framebuffer;
     fake::array_targets = fake::written_targets();
 }

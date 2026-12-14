@@ -603,7 +603,7 @@ struct GlesDirect::Impl {
     // Older copies whose bytes newer ones overlap, oldest first. The bytes each writes and no
     // newer copy covers are disjoint from each other's and from those of every copy in copies.
     std::vector<GlesResidentCopy> shadowed;
-    std::uint64_t stamps = 0;
+    std::uint64_t stamps = 0, serials = 0;
     // The most bytes a copy in copies spans: copies starting this far before an address can reach it.
     std::size_t widest = 0;
     // The bytes copies and shadowed hold, as [begin, end) addresses, for resident_in on other
@@ -621,13 +621,18 @@ struct GlesDirect::Impl {
     struct SpareTarget { int width, height; GLuint texture, framebuffer; std::uint64_t frame; };
     std::vector<SpareTarget> spare_targets;
     // Textures made on the GPU from a resident copy, for lookups the copy cannot serve itself:
-    // its top-left part (crop), its rows plus memory rows below (extend), or its I4/I8 values
-    // through a CI palette (palette, with key the palette's hash and the palette texture).
-    enum class CropKind : std::uint8_t { crop, extend, palette };
+    // its top-left part (crop), its rows plus memory rows below (extend), its I4/I8 values
+    // through a CI palette (palette, with key the palette's hash and the palette texture), or
+    // memory with copies over it (compose, with token the lookup's address and key its sources).
+    enum class CropKind : std::uint8_t { crop, extend, palette, compose };
     struct Crop {
         std::uint32_t token; unsigned width, height; GLuint texture, framebuffer;
         std::uint64_t key = 0; CropKind kind = CropKind::crop; GLuint palette = 0;
+        std::uint64_t used = 0; // The frame a compose texture was last looked up.
     };
+    // The copies the current lookup composes from; see composable().
+    struct Placed { std::uint64_t serial; GLuint texture; int left, top, width, height; };
+    std::vector<Placed> composing;
     std::vector<Crop> crops;
     std::vector<std::uint8_t> vertices, scratch;
     UniformBytes uniforms;
@@ -1000,6 +1005,7 @@ struct GlesDirect::Impl {
                 for (const auto& s : spare_targets) { glDeleteFramebuffers(1, &s.framebuffer); glDeleteTextures(1, &s.texture); }
                 for (const auto& c : crops) { glDeleteFramebuffers(1, &c.framebuffer); glDeleteTextures(1, &c.texture); if (c.palette) glDeleteTextures(1, &c.palette); }
                 if (palette_program) glDeleteProgram(palette_program);
+                if (compose_program) glDeleteProgram(compose_program);
                 for (const auto& a : arenas) if (a.buffer) glDeleteBuffers(1, &a.buffer);
                 for (const auto& v : geometry_vaos) glDeleteVertexArrays(1, &v.second);
                 glDeleteTextures(GLsizei(names.textures.size()), names.textures.data());
@@ -1432,6 +1438,7 @@ struct GlesDirect::Impl {
             key.palette_hash = hash_bytes(scratch.data(), scratch.size());
         }
         if (d.format == TextureFormat::cmpr) key.model = cmpr;
+        composing.clear();
         if (!copies.empty() || !shadowed.empty()) if (const auto name = resident(state, d, key.levels, memory, key.palette_hash)) return name;
         const std::uint64_t fields[] = {key.address, key.image, key.levels, key.palette, key.palette_hash,
                                         static_cast<std::uint64_t>(key.model)};
@@ -1530,8 +1537,9 @@ struct GlesDirect::Impl {
             texture_index.emplace(key_hash, entry);
         }
         entry->used = ++sequence; entry->segment = segment;
+        const auto name = composing.empty() ? entry->name : compose(entry->name, entry->content, d);
         evict_textures();
-        return entry->name;
+        return name;
     }
     std::vector<std::map<std::uint32_t, GlesResidentCopy>::iterator> overlapping(std::uint32_t begin, std::size_t bytes) {
         std::vector<std::map<std::uint32_t, GlesResidentCopy>::iterator> found;
@@ -1598,13 +1606,8 @@ struct GlesDirect::Impl {
         const auto bytes = texture_source_bytes(d, levels);
         auto found = overlapping(d.address, bytes);
         found.erase(std::remove_if(found.begin(), found.end(), [&](auto it) { return !owns_any(it->second, d.address, bytes); }), found.end());
-        bool older = false;
-        for (auto it = shadowed.begin(); it != shadowed.end();) {
-            if (!owns_any(*it, d.address, bytes)) { ++it; continue; }
-            sync_stats::Context ctx("materialize: texture overlaps shadowed copy");
-            materialize(*it); it = shadowed.erase(it); older = true;
-        }
-        if (found.empty()) { if (older) { textures_changed(); publish(); } return 0; }
+        const bool older = std::any_of(shadowed.begin(), shadowed.end(), [&](const GlesResidentCopy& c) { return owns_any(c, d.address, bytes); });
+        if (found.empty() && !older) return 0;
         if (found.size() == 1 && !older) {
             const auto& c = found[0]->second;
             const auto& p = c.plan;
@@ -1634,12 +1637,77 @@ struct GlesDirect::Impl {
                 return palette_lookup(state, found[0]->first, c, d, palette_hash);
             }
         }
+        const char* refused = composable(d, levels, bytes);
+        if (!refused) return 0;
+        ++stats.resident_fallbacks;
+        if (sync_stats::enabled()) log_compose_refusal(d, levels, refused);
+        if (older) {
+            sync_stats::Context ctx("materialize: texture overlaps shadowed copy");
+            for (auto it = shadowed.begin(); it != shadowed.end();) {
+                if (!owns_any(*it, d.address, bytes)) { ++it; continue; }
+                materialize(*it); it = shadowed.erase(it);
+            }
+            if (found.empty()) { textures_changed(); publish(); return 0; }
+        }
         sync_stats::Context ctx("materialize: texture not a plain copy match");
         if (sync_stats::enabled()) log_materialize_case(d, levels, found);
         for (auto it : found) materialize(it);
         textures_changed();
         publish();
         return 0;
+    }
+    // Where each copy whose tile rows meet the lookup's bytes sits in the lookup: its texel
+    // (x, y) is the lookup's (x + left, y + top). Fills composing, oldest first, when every such
+    // copy samples as the lookup's format with the lookup's row stride from a whole tile of it,
+    // and no host transfer wrote over its bytes; otherwise names why not.
+    const char* composable(const TextureDescriptor& d, unsigned levels, std::size_t bytes) {
+        composing.clear();
+        if (levels != 1) return "mips";
+        unsigned tile_width = 4, tile_rows = 4, tile_bytes = 32;
+        switch (d.format) {
+        case TextureFormat::i4: tile_width = 8; tile_rows = 8; break;
+        case TextureFormat::i8: tile_width = 8; break;
+        case TextureFormat::ia8: case TextureFormat::rgb565: case TextureFormat::rgb5a3: break;
+        case TextureFormat::rgba8: tile_bytes = 64; break;
+        default: return "format";
+        }
+        const std::int64_t stride = std::int64_t{(d.width + tile_width - 1u) / tile_width} * tile_bytes;
+        const auto meets = [&](const GlesResidentCopy& c) {
+            const bool contiguous = !c.rows.count || c.rows.bytes >= c.rows.stride;
+            for (std::size_t row = 0; row < (contiguous ? 1 : c.rows.count); ++row) {
+                const std::uint64_t from = std::uint64_t{c.token} + (contiguous ? 0 : row * c.rows.stride);
+                const std::uint64_t to = from + (contiguous ? c.bytes : c.rows.bytes);
+                if (from < std::uint64_t{d.address} + bytes && d.address < to) return true;
+            }
+            return false;
+        };
+        const auto add = [&](const GlesResidentCopy& c) -> const char* {
+            if (!meets(c)) return nullptr;
+            if (texture_copy_sample_format(c.plan) != static_cast<unsigned>(d.format)) return "copy format";
+            if (std::int64_t(c.plan.stride) != stride) return "stride";
+            if (c.written) return "transfer";
+            const auto offset = std::int64_t{c.token} - std::int64_t{d.address};
+            const auto row = offset >= 0 ? offset / stride : -((-offset + stride - 1) / stride);
+            const auto column = offset - row * stride;
+            if (column % tile_bytes || column + std::int64_t(c.rows.bytes ? c.rows.bytes : c.bytes) > stride) return "tile";
+            if (!intact(c)) return "overwritten";
+            composing.push_back({c.serial, c.texture, int(column / tile_bytes * tile_width), int(row * tile_rows),
+                                 c.plan.destination_width(), c.plan.destination_height()});
+            return nullptr;
+        };
+        for (const auto& c : shadowed) if (const auto why = add(c)) { composing.clear(); return why; }
+        for (auto it : overlapping(d.address, bytes)) if (const auto why = add(it->second)) { composing.clear(); return why; }
+        if (composing.empty()) return "none";
+        std::sort(composing.begin(), composing.end(), [](const Placed& a, const Placed& b) { return a.serial < b.serial; });
+        return nullptr;
+    }
+    // Diagnostic: once per distinct case, why a lookup over resident copies was not composed.
+    void log_compose_refusal(const TextureDescriptor& d, unsigned levels, const char* why) {
+        static std::set<std::string> seen;
+        char text[256];
+        std::snprintf(text, sizeof text, "compose refused: sample addr=0x%08x fmt=%u %ux%u levels=%u | why: %s",
+                      unsigned(d.address), unsigned(d.format), unsigned(d.width), unsigned(d.height), levels, why);
+        if (seen.insert(text).second) std::fprintf(stderr, "%s\n", text);
     }
     void publish() {
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> next;
@@ -1720,6 +1788,7 @@ struct GlesDirect::Impl {
         for (auto it = shadowed.begin(); it != shadowed.end();) {
             if (!reached(*it, begin, size, from, to)) { ++it; continue; }
             changed = true; ++stats.dma_overwritten;
+            it->written = true;
             if (it->cover(from, to)) { retire_shadowed(*it); it = shadowed.erase(it); } else ++it;
         }
         for (auto it = copies.begin(); it != copies.end();) {
@@ -1727,6 +1796,7 @@ struct GlesDirect::Impl {
             changed = true; ++stats.dma_overwritten;
             if (it->second.cover(from, to)) { retire_target(it->second); it = copies.erase(it); continue; }
             drop_crops(it->first);
+            it->second.written = true;
             shadowed.push_back(std::move(it->second));
             it = copies.erase(it);
         }
@@ -1908,6 +1978,85 @@ struct GlesDirect::Impl {
         " color=texelFetch(uPalette,ivec2(i,0),0);\n}\n";
     GLuint palette_program = 0;
     GLint palette_scale = -1;
+    // The lookup's texels as memory holds them once the copies in composing are stored there:
+    // the texture decoded from memory, then each copy's texels at its place, oldest first. Kept
+    // while the memory texture and the copies stay the same.
+    GLuint compose(GLuint base, std::uint64_t content, const TextureDescriptor& d) {
+        std::vector<std::uint64_t> fields{base, content, static_cast<std::uint64_t>(d.format)};
+        for (const auto& p : composing) fields.push_back(p.serial);
+        const auto key = hash_bytes(reinterpret_cast<const std::uint8_t*>(fields.data()), fields.size() * sizeof fields[0]);
+        ++stats.resident_hits; ++stats.resident_composed;
+        for (auto it = crops.begin(); it != crops.end(); ++it) {
+            if (it->token != d.address || it->kind != CropKind::compose || it->width != d.width || it->height != d.height) continue;
+            if (it->key == key) { it->used = frame; return it->texture; }
+            retire_crop(it);
+            break;
+        }
+        const auto t = target_of(int(d.width), int(d.height));
+        crops.push_back({d.address, d.width, d.height, t.texture, t.framebuffer, key, CropKind::compose, 0, frame});
+        // A source's texel (x, y) lands at (x + left, y + top), clipped to the box.
+        struct Part { GLuint texture; GLint left, top; std::array<GLint, 4> box; };
+        auto parts = std::make_shared<std::vector<Part>>();
+        parts->push_back({base, 0, 0, {0, 0, GLint(d.width), GLint(d.height)}});
+        for (const auto& p : composing) {
+            const int left = std::max(p.left, 0), top = std::max(p.top, 0);
+            const int right = std::min(p.left + p.width, int(d.width)), bottom = std::min(p.top + p.height, int(d.height));
+            if (left < right && top < bottom) parts->push_back({p.texture, p.left, p.top, {left, top, right - left, bottom - top}});
+        }
+        pending.push_back([this, parts, texture = t.texture, framebuffer = t.framebuffer, width = GLsizei(d.width), height = GLsizei(d.height)] {
+            sync_stats::Task timed("seg: compose copies");
+            if (!compose_program) {
+                GlesProgramCache uncached{""};
+                compose_program = gx::link_program(palette_vertex, compose_fragment, uncached);
+                glUseProgram(compose_program);
+                glUniform1i(glGetUniformLocation(compose_program, "uSource"), 0);
+                compose_offset = glGetUniformLocation(compose_program, "uOffset");
+            }
+            glActiveTexture(GL_TEXTURE0);
+            // Spare targets keep the swizzle of their last use; the sources' own swizzles apply as they are read.
+            glBindTexture(GL_TEXTURE_2D, texture);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_GREEN);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_BLUE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
+            glBindSampler(0, 0);
+            GLint read = 0, draw = 0;
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+            // The segment that follows sets all of its own raster state.
+            glDisable(GL_SCISSOR_TEST); glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_STENCIL_TEST);
+            glDisable(GL_CULL_FACE); glDisable(GL_DITHER);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+            glViewport(0, 0, width, height);
+            const GLenum output = GL_COLOR_ATTACHMENT0;
+            glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &output);
+            glUseProgram(compose_program);
+            glBindVertexArray(0);
+            glEnable(GL_SCISSOR_TEST);
+            for (const auto& part : *parts) {
+                glBindTexture(GL_TEXTURE_2D, part.texture);
+                glUniform2i(compose_offset, part.left, part.top);
+                glScissor(part.box[0], part.box[1], part.box[2], part.box[3]);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+            }
+            glDisable(GL_SCISSOR_TEST);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, GLuint(read));
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GLuint(draw));
+            gl_check("resident copy composition");
+        });
+        return t.texture;
+    }
+    // Compose textures no lookup used for two frames: their sources have changed or gone.
+    void prune_compositions() {
+        for (auto it = crops.begin(); it != crops.end();)
+            it = it->kind == CropKind::compose && it->used + 2 < frame ? retire_crop(it) : std::next(it);
+    }
+    static constexpr const char* compose_fragment =
+        "#version 300 es\nprecision highp float;\n"
+        "uniform highp sampler2D uSource;\nuniform ivec2 uOffset;\n"
+        "layout(location=0) out vec4 color;\n"
+        "void main(){ color=texelFetch(uSource,ivec2(gl_FragCoord.xy)-uOffset,0); }\n";
+    GLuint compose_program = 0;
+    GLint compose_offset = -1;
     void drop_crops(std::uint32_t token) {
         for (auto it = crops.begin(); it != crops.end();) {
             if (it->token != token) { ++it; continue; }
@@ -1969,6 +2118,7 @@ struct GlesDirect::Impl {
         auto& entry = copies[token];
         entry = {token, bytes, t.texture, t.framebuffer, p, destination, capacity};
         entry.rows = rows;
+        entry.serial = ++serials;
         if (write_back || landed) {
             entry.write_back = write_back;
             entry.expected = std::make_shared<const std::vector<std::uint8_t>>(destination, destination + bytes);
@@ -3515,7 +3665,7 @@ void GlesDirect::draw(const State& state, const Draw& draw, MemoryReader& memory
 void GlesDirect::flush() { impl_->flush(); }
 void GlesDirect::discard_draws() { impl_->flush(true); }
 std::uint64_t GlesDirect::rendered_flushes() const { return impl_->rendered_flushes; }
-void GlesDirect::next_frame() { ++impl_->frame; impl_->textures_changed(); impl_->pack_loose(); }
+void GlesDirect::next_frame() { ++impl_->frame; impl_->textures_changed(); impl_->pack_loose(); impl_->prune_compositions(); }
 void GlesDirect::invalidate(const void* data, std::size_t size) {
     impl_->invalidate_pointer(static_cast<const std::uint8_t*>(data), size);
 }
