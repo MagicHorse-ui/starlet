@@ -3108,12 +3108,13 @@ struct GlesDirect::Impl {
     // lower: the part of a split draw in the EFB rows below the frame.
     void apply_raster(const DrawStateView& s, bool lower) {
         const auto& r = s.raster;
-        const bool fresh = !gl.valid;
+        bool fresh = !gl.valid;
         gl.valid = true;
         const bool strip = r.strip || lower;
         if (gl.strip != strip) {
             if (strip && !target.strip_framebuffer) throw std::runtime_error("direct renderer has no EFB strip target");
-            glBindFramebuffer(GL_FRAMEBUFFER, strip ? target.strip_framebuffer : efb_framebuffer);
+            if (strip && target.strip_clears && target.strip_clears()) fresh = true;
+            else glBindFramebuffer(GL_FRAMEBUFFER, strip ? target.strip_framebuffer : efb_framebuffer);
             gl.strip = strip;
         }
         const auto& viewport = lower ? r.strip_viewport : r.viewport;
@@ -3285,6 +3286,7 @@ struct GlesDirect::Impl {
                 for (auto& r : seg.records) r.program->uniform_chain_valid = false;
                 stats.dropped_draws += seg.records.size();
             } else {
+                if (target.frame_clears) target.frame_clears();
                 draw_segment(seg);
             }
         }

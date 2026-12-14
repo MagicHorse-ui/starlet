@@ -384,14 +384,33 @@ struct GlesRenderer::Impl {
     GLuint offscreen_color = 0, offscreen_depth = 0; // The EFB's own while an offscreen pass is open.
     // GL thread. A constant clear waits for the next task, so it starts the pass that uses its
     // attachments instead of a pass of its own: [0] the EFB's, [1] an offscreen pass's.
-    std::optional<EfbClear> waiting_clears[2];
+    std::vector<EfbClear> waiting_clears[2];
     bool offscreen_attached = false;
     void settle_clear() {
         auto& waiting = waiting_clears[offscreen_attached];
-        if (!waiting) return;
-        const auto operation = *waiting;
-        waiting.reset();
-        clear_efb_now(operation, true);
+        if (waiting.empty()) return;
+        const auto operations = std::move(waiting);
+        waiting.clear();
+        for (const auto& operation : operations) clear_efb_now(operation, true);
+    }
+    // GL thread. Constant clears of the strip wait for its next use, whose pass they start.
+    std::vector<EfbClear> strip_clears;
+    // Runs them, leaving the strip bound; true if there were any.
+    bool settle_strip() {
+        if (strip_clears.empty()) return false;
+        glBindFramebuffer(GL_FRAMEBUFFER, strip_framebuffer);
+        glEnable(GL_SCISSOR_TEST); glDisable(GL_DITHER); glDisable(GL_RASTERIZER_DISCARD);
+        for (const auto& c : strip_clears) {
+            const auto v = divide_rect(c.strip_rectangle, divisor);
+            glScissor(v.x, v.y, v.width, v.height);
+            glColorMask(c.color_write, c.color_write, c.color_write, c.alpha_write); glDepthMask(c.depth_write);
+            const auto& t = c.tile[0];
+            glClearColor(t[0] / 255.0f, t[1] / 255.0f, t[2] / 255.0f, t[3] / 255.0f); glClearDepthf(c.depth / 16777215.0f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        }
+        strip_clears.clear();
+        gl_check("EFB strip clear");
+        return true;
     }
     std::vector<ResidentProgram> resident_programs;
     struct Xfb { const std::uint8_t* data; GLuint texture; int width, height; GLuint framebuffer = 0; };
@@ -833,7 +852,8 @@ void main(){
         std::function<void(std::function<void()>)> post;
     } submission;
     std::function<void()> swap;
-    // keeps_clears: the task only swaps attachments, so a waiting clear stays for the work after it.
+    // keeps_clears: the task only swaps attachments or settles the waiting clears it reads itself,
+    // so they stay for the work after it.
     void execute(std::function<void()> op, bool wait, bool keeps_clears = false) {
         auto& q = submission;
         if (!keeps_clears) op = [this, inner = std::move(op)] { settle_clear(); inner(); };
@@ -1012,7 +1032,8 @@ void main(){
             if (rgba6 == g.rgba6) return false;
             g.reinterpret_format(rgba6); return true;
         }, [&g](const GlesResidentCopy& copy) { sync_stats::Context ctx(sync_stats::context("materialize")); g.flush_copies(); g.execute([&g, &copy] { g.materialize(copy); }, true); },
-        [&g](std::function<void()> op, bool wait) { g.execute(std::move(op), wait); }, strip_framebuffer, divisor});
+        [&g](std::function<void()> op, bool wait) { g.execute(std::move(op), wait, true); }, strip_framebuffer, divisor,
+        [&g] { return g.settle_strip(); }, [&g] { g.settle_clear(); }});
         shared_direct.store(direct.get(), std::memory_order_release);
     }
     void flush_direct() {
@@ -1507,6 +1528,26 @@ void main(){
                            " highp vec2 p=vec2(uRect.x+uRect.z*gl_FragCoord.x,uEfb.y-uRect.y-uRect.z*gl_FragCoord.y)/uEfb;\n"
                            " vec4 c=texture(uImage,p);\n" + (p.rgba6 ? "" : " c.a=1.0;\n") + " color=" + value + ";\n}\n";
     }
+    static bool overlaps(const RasterRect& a, const RasterRect& b) {
+        return a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0 &&
+               a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+    }
+    // The rectangles copy p reads in the frame's and the strip's targets (GLES lower-left origin),
+    // widened for the copy filter's row taps and the render divisor's rounding. Not across, so
+    // copies of side-by-side tiles do not touch each other's clears.
+    std::pair<RasterRect, RasterRect> copy_reads(const TextureCopy& p) const {
+        RasterRect frame, strip;
+        if (p.strip) strip = {p.x, EfbLayout::rows - p.y - p.height, p.width, p.height};
+        else if (!p.split) frame = {p.x, efb_height - p.y - p.height, p.width, p.height};
+        else {
+            const int below = p.y + p.height - efb_height;
+            frame = {p.x, 0, p.width, efb_height - p.y};
+            strip = {p.x, efb_strip_height - below, p.width, below};
+        }
+        const int mx = divisor - 1, my = 2 * divisor - 1;
+        const auto widen = [&](RasterRect r) { return r.width && r.height ? RasterRect{r.x - mx, r.y - my, r.width + 2 * mx, r.height + 2 * my} : r; };
+        return {widen(frame), widen(strip)};
+    }
     // A copy whose clear rewrites a whole attachment the copy does not read leaves that
     // attachment's contents dead: invalidating it spares the GPU writing it back when the
     // copy ends the pass. Colour invalidation needs alpha cleared too (RGB8 keeps it opaque).
@@ -1610,6 +1651,9 @@ void main(){
         const GLuint destination = count > 1 ? merge_framebuffer : targets[0].framebuffer;
         if (blit_copy(p)) {
             fullscreen_state();
+            // Set before the blit: on Mali, changing a target the queued blit writes waits for it.
+            glActiveTexture(GL_TEXTURE0);
+            for (unsigned i = 0; i < count; ++i) set_copy_swizzle(plans[i], targets[i].texture);
             const int top = p.strip ? EfbLayout::rows : efb_height;
             glBindFramebuffer(GL_READ_FRAMEBUFFER, p.strip ? strip_framebuffer : color_framebuffer ? color_framebuffer : framebuffer);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, destination);
@@ -1625,8 +1669,6 @@ void main(){
             } else
                 blit_efb({p.x, top - p.y - p.height, p.width, p.height}, 0, p.destination_height(), p.destination_width(), 0, filter);
             if (count > 1) detach_merged(count);
-            glActiveTexture(GL_TEXTURE0);
-            for (unsigned i = 0; i < count; ++i) set_copy_swizzle(plans[i], targets[i].texture);
             glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
             gl_check("resident EFB texture blit");
             return;
@@ -1790,6 +1832,14 @@ void main(){
     // GL thread: renders the queued copies, one pass for all, then the last one's clear.
     void render_copies(const std::vector<PendingCopy>& copies) {
         const auto& p = copies.front().plan, &last = copies.back().plan;
+        // Clears waiting outside the rows this pass reads keep waiting, so a run of clearing copies
+        // reads the EFB without a write between its blits; a format change redraws all of it.
+        const auto [frame_read, strip_read] = copy_reads(p);
+        const auto touches = [](const std::vector<EfbClear>& clears, const RasterRect& read, bool strip) {
+            return std::any_of(clears.begin(), clears.end(), [&](const EfbClear& c) { return overlaps(strip ? c.strip_rectangle : c.rectangle, read); });
+        };
+        if ((!p.depth && p.rgba6 != rgba6) || touches(waiting_clears[offscreen_attached], frame_read, false)) settle_clear();
+        if (touches(strip_clears, strip_read, true)) settle_strip();
         if (!p.depth) reinterpret_format(p.rgba6);
         if (last.clear) invalidate_cleared(last);
         TextureCopy plans[merged_targets];
@@ -1807,7 +1857,7 @@ void main(){
         sync_stats::Context ctx("gl: resident copies");
         g.execute([&g, copies = std::move(pending_copies)] {
             try { g.render_copies(copies); } catch (...) { g.failed = true; throw; }
-        }, false);
+        }, false, true);
         pending_copies.clear();
     }
     // Newer copies own the covered ranges: their bytes stay.
@@ -1939,7 +1989,7 @@ void GlesRenderer::clear(std::array<std::uint8_t, 3> color) {
     auto& g = *impl_; g.require_ready();
     ++g.efb_writes;
     try {
-        g.waiting_clears[g.offscreen_attached].reset();
+        g.waiting_clears[g.offscreen_attached].clear();
         glBindFramebuffer(GL_FRAMEBUFFER, g.framebuffer);
         glDisable(GL_SCISSOR_TEST); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE); glDepthMask(GL_TRUE);
         glClearColor(color[0] / 255.0f, color[1] / 255.0f, color[2] / 255.0f, 1); glClearDepthf(1);
@@ -1980,7 +2030,7 @@ void GlesRenderer::end_offscreen() {
     ++g.efb_writes;
     g.execute([&g] {
         // Nothing reads the pair after the pass, and the next pass clears it whole.
-        g.waiting_clears[1].reset();
+        g.waiting_clears[1].clear();
         g.swap_offscreen();
         g.offscreen_attached = false;
         glBindFramebuffer(GL_FRAMEBUFFER, g.framebuffer);
@@ -2001,7 +2051,7 @@ void GlesRenderer::Impl::begin_offscreen_gl() {
     }
     swap_offscreen();
     offscreen_attached = true;
-    waiting_clears[1].reset();
+    waiting_clears[1].clear();
     glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
         throw std::runtime_error("offscreen framebuffer is incomplete");
@@ -2143,10 +2193,24 @@ void GlesRenderer::Impl::end_bloom_gl(const EfbBloom& p) {
 }
 void GlesRenderer::Impl::clear_efb_gl(const EfbClear& operation) {
     const bool constant = std::all_of(operation.tile.begin(),operation.tile.end(),[&](const auto& c){return c==operation.tile[0];});
-    if (constant && !operation.strip_rectangle.width && operation.rgba6 == rgba6) {
-        waiting_clears[offscreen_attached] = operation;
+    const auto& r = operation.rectangle, &s = operation.strip_rectangle;
+    if (constant && operation.rgba6 == rgba6) {
+        // Each target's part waits to start its next pass instead of taking a pass of its own.
+        if (s.width && s.height) {
+            // Bounds the queue when nothing uses the strip.
+            if (strip_clears.size() == 64) settle_strip();
+            strip_clears.push_back(operation);
+        }
+        if (r.width && r.height) {
+            auto frame = operation;
+            frame.strip_rectangle = {};
+            waiting_clears[offscreen_attached].push_back(frame);
+        }
         return;
     }
+    // Inside a copy task earlier clears may still wait; they run first.
+    settle_clear();
+    if (s.width && s.height) settle_strip();
     clear_efb_now(operation, false);
 }
 // waited: a clear without a format change, run late; formats set since then stay.
@@ -3241,6 +3305,7 @@ std::uint32_t GlesRenderer::Impl::peek_strip(int x, int y, bool color) {
         sync_stats::Context ctx("live-strip-color-peek");
         execute([&] {
             try {
+                settle_strip();
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, strip_framebuffer);
                 glBindBuffer(GL_PIXEL_PACK_BUFFER, 0); glPixelStorei(GL_PACK_ALIGNMENT, 1);
                 glPixelStorei(GL_PACK_ROW_LENGTH, 0); glPixelStorei(GL_PACK_SKIP_ROWS, 0); glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
@@ -3256,6 +3321,7 @@ std::uint32_t GlesRenderer::Impl::peek_strip(int x, int y, bool color) {
         sync_stats::Context ctx("live-strip-depth-peek");
         execute([&] {
             try {
+                settle_strip();
                 copy_surface();
                 pack_efb(copy_framebuffer, 0, 0, render_width, render_strip_height, 1, false, strip_depth, strip_color);
                 glBindBuffer(GL_PIXEL_PACK_BUFFER, 0); glPixelStorei(GL_PACK_ALIGNMENT, 1);

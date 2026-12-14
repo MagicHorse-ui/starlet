@@ -99,11 +99,14 @@ std::vector<GLuint> blit_targets, array_targets;
 // Each texture's swizzle as last set.
 std::map<GLuint, std::array<GLint, 4>> swizzles;
 unsigned draws_at_blit = 0;
+unsigned clears_at_blit = 0;
 // The last blit's read framebuffer, draw framebuffer and source rectangle (x0, y0, x1, y1).
 GLuint blit_source = 0, blit_destination = 0;
 std::array<GLint, 4> blit_rect{};
 // The viewport and scissor box as last set.
 std::array<GLint, 4> viewport{}, scissor{};
+// The scissor box of the last scissored clear.
+std::array<GLint, 4> clear_scissor{};
 // Capabilities other than the depth test, for glIsEnabled.
 std::set<GLenum> enabled;
 std::vector<GLuint> written_targets() {
@@ -222,6 +225,7 @@ void glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint
     ++fake::blits;
     fake::blit_targets = fake::written_targets();
     fake::draws_at_blit = fake::draws;
+    fake::clears_at_blit = fake::clears;
     fake::blit_source = fake::read_framebuffer; fake::blit_destination = fake::framebuffer;
     fake::blit_rect = {srcX0, srcY0, srcX1, srcY1};
 }
@@ -243,7 +247,10 @@ void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage
     }
 }
 GLenum glCheckFramebufferStatus(GLenum target) { return GL_FRAMEBUFFER_COMPLETE; }
-void glClear(GLbitfield mask) { ++fake::clears; if (fake::enabled.count(GL_SCISSOR_TEST)) ++fake::scissored_clears; }
+void glClear(GLbitfield mask) {
+    ++fake::clears;
+    if (fake::enabled.count(GL_SCISSOR_TEST)) { ++fake::scissored_clears; fake::clear_scissor = fake::scissor; }
+}
 void glInvalidateFramebuffer(GLenum, GLsizei count, const GLenum* attachments) {
     for (GLsizei i = 0; i < count; ++i) {
         fake::invalidated.push_back(attachments[i]);

@@ -45,7 +45,7 @@ extern bool map_pattern;
 extern int read_pattern_row;
 extern unsigned blits;
 extern GLuint blit_source, blit_destination;
-extern std::array<GLint, 4> blit_rect, viewport, scissor, last_ivec4;
+extern std::array<GLint, 4> blit_rect, viewport, scissor, clear_scissor, last_ivec4;
 extern unsigned clears, uploads, draws, draw_first, sampler_seen, pack_seen, unpack_seen, pack_pbo_seen, unpack_pbo_seen;
 extern std::size_t pack_required, unpack_required;
 extern std::map<GLuint, GLuint> color_attachments;
@@ -72,6 +72,7 @@ extern unsigned texture_copies;
 extern std::vector<GLsync> fences, waited_fences;
 extern std::vector<GLuint> blit_targets, array_targets;
 extern unsigned draws_at_blit;
+extern unsigned clears_at_blit;
 extern std::map<GLuint, std::array<GLint, 4>> swizzles;
 extern GLuint copy_source, copy_texture, array_framebuffer, draw_texture;
 extern std::array<GLint, 4> copy_rect;
@@ -491,6 +492,20 @@ void strip_row_peeks() {
     reads=fake::read_pixels;
     renderer.peek_depth(10,10);
     check(fake::read_pixels==reads+1 && fake::pack_required==640u*456u*4u,"frame peeks still read the frame's rows");
+}
+// A constant clear across the frame's last row waits in two parts: the frame's for the next GL
+// work, the strip's for the strip's next use.
+void split_clear_waits_per_target() {
+    GlesRenderer renderer; EfbClear clear; clear.rectangle={0,0,32,24}; clear.strip_rectangle={0,40,32,8};
+    clear.color_write=true; clear.depth_write=false;
+    const auto count=fake::clears; renderer.clear_efb(clear);
+    check(fake::clears==count,"a split constant clear waits");
+    renderer.present(640,480);
+    check(fake::clears==count+1,"the next GL work runs only the frame's part");
+    renderer.peek_color(5,500);
+    check(fake::clears==count+2,"a strip peek runs the strip's part first");
+    renderer.peek_color(5,500);
+    check(fake::clears==count+2,"the strip's part runs once");
 }
 // Live depth peeks with no EFB write between them share one readback of the whole EFB's depth;
 // an EFB write in between makes the next peek read it again.
@@ -1360,6 +1375,25 @@ void merged_copies() {
         renderer.copy_texture_resident(copy(6, 0), bytes.data() + 2048, 512, 0x8800);
         renderer.wait_until_idle();
         check(fake::blit_targets.size() == 1 && renderer.stats().merged_copies == 5 + 3, "at most four targets share a pass");
+        TextureCopy left = copy(6, 0), right = copy(6, 16);
+        EfbClear tile; tile.color_write = true;
+        tile.rectangle = {0, 456 - 8, 16, 8}; left.clear = tile;
+        tile.rectangle = {16, 456 - 8, 16, 8}; right.clear = tile;
+        // The first clear sets the EFB's format, which clears that change it do at once; later
+        // rounds reuse the spare targets of earlier ones instead of creating them.
+        for (int round = 0; round < 4; ++round) {
+            renderer.copy_texture_resident(left, bytes.data(), 512, 0x8000);
+            renderer.copy_texture_resident(right, bytes.data() + 512, 512, 0x8200);
+            renderer.present(640, 480);
+        }
+        const auto waiting = fake::clears, blits_before = fake::blits;
+        renderer.copy_texture_resident(left, bytes.data(), 512, 0x8000);
+        renderer.copy_texture_resident(right, bytes.data() + 512, 512, 0x8200);
+        renderer.wait_until_idle();
+        check(fake::blits == blits_before + 2 && fake::clears_at_blit == waiting && fake::clears == waiting,
+              "clearing copies of other rectangles read the EFB with the earlier clears still waiting");
+        renderer.present(640, 480);
+        check(fake::clears == waiting + 2, "and the next renderer call runs them");
     }
     {
         GlesRenderer renderer; Fixture f;
@@ -2409,12 +2443,12 @@ void half_resolution() {
     check(fake::blit_rect == Box{8, 208, 40, 224}, "colour copies blit the rendered pixels");
     copy.depth = true;
     renderer.copy_texture_resident(copy, bytes.data(), bytes.size(), 0x8000); renderer.wait_until_idle();
-    check(fake::scissor == Box{4, 4, 50, 25}, "clears round their edges as draws do");
     check(fake::viewport == Box{0, 0, 64, 32}, "a copied texture keeps its size");
     check(std::any_of(fake::shader_sources.begin(), fake::shader_sources.end(),
                       [](const std::string& s) { return s.find("texelFetch(image,(pixel)/2,lod)") != std::string::npos; }),
           "shaders that fetch EFB texels address them by EFB pixel");
     renderer.present(640, 480);
+    check(fake::clear_scissor == Box{4, 4, 50, 25}, "clears round their edges as draws do");
     check(fake::blit_rect == Box{0, 0, 320, 228}, "presentation scales up the rendered pixels");
     const int depth = renderer.request_depth_readback();
     check(depth >= 0 && fake::pack_required == 320u * 228 * 4, "depth readbacks take the rendered pixels");
@@ -3011,7 +3045,7 @@ int main() {
         validation_precedes_mutation();
         warm_shader_validation(); rgb8_replacement_boundary(); clear_boundary(); waiting_clears(); efb_layout_boundary();
         display_copy_boundary(); repeated_presentation();
-        large_texture_working_set(); direct_draw_path(); live_depth_peeks_share_a_readback(); strip_row_peeks(); asynchronous_depth_readback();
+        large_texture_working_set(); direct_draw_path(); live_depth_peeks_share_a_readback(); strip_row_peeks(); split_clear_waits_per_target(); asynchronous_depth_readback();
         rejected_program_skips_draws();
         unready_program_policy();
         program_reuse_across_tev_colours();

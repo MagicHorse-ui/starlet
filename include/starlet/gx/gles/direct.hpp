@@ -182,6 +182,13 @@ public:
         unsigned strip_framebuffer = 0;
         // The framebuffers are 1/divisor of the EFB's size; see GlesLimits::render_divisor.
         int divisor = 1;
+        // GL thread, before draws into the strip: runs the clears waiting for it with the strip
+        // bound, so they start its pass. True if it ran any; the strip is then bound and the
+        // scissor, colour and depth masks changed.
+        std::function<bool()> strip_clears;
+        // GL thread, before a segment's draws: runs the clears waiting for the EFB. Work through
+        // execute, which never needs them, leaves them waiting.
+        std::function<void()> frame_clears;
     };
     GlesDirect(GlesDirectLimits, FramebufferFetch, Target);
     ~GlesDirect();
