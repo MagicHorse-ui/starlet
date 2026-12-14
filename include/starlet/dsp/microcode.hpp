@@ -32,7 +32,8 @@ class Host {
 public:
     virtual ~Host() = default;
     // A mail for the CPU; with `interrupt` the DSP interrupt rises when it reaches the mailbox.
-    // The later JASystem model sends its mails from its render thread.
+    // The later JASystem model sends its mails from its render thread, the Wii AX model its
+    // end-of-list mail.
     virtual void send_mail(std::uint32_t mail, bool interrupt) = 0;
     // The DSP interrupt without a mail.
     virtual void raise_interrupt() = 0;

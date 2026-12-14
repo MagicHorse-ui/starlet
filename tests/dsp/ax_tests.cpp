@@ -1,8 +1,11 @@
 #include "starlet/dsp/coef_rom.hpp"
 #include "starlet/dsp/microcode.hpp"
 
+#include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -25,9 +28,13 @@ struct FakeHost : Host {
     std::vector<std::uint8_t> mem2;
     std::vector<std::uint8_t> aram_bytes = std::vector<std::uint8_t>(kAramBytes);
     Mails mails;
+    std::mutex mails_mutex;   // the Wii AX model's render thread sends mails too
     std::vector<std::string> lines;
 
-    void send_mail(std::uint32_t mail, bool interrupt) override { mails.emplace_back(mail, interrupt); }
+    void send_mail(std::uint32_t mail, bool interrupt) override {
+        std::lock_guard<std::mutex> lock(mails_mutex);
+        mails.emplace_back(mail, interrupt);
+    }
     void raise_interrupt() override {}
     void post_interrupt() override {}
     explicit FakeHost(std::uint32_t main_bytes = 0x100000, std::uint32_t mem2_bytes = 0)
@@ -40,7 +47,21 @@ struct FakeHost : Host {
     }
     const std::uint8_t* aram() override { return aram_bytes.data(); }
     void log(const char* line) override { lines.emplace_back(line); }
-    Mails take() { return std::exchange(mails, {}); }
+    Mails take() {
+        std::lock_guard<std::mutex> lock(mails_mutex);
+        return std::exchange(mails, {});
+    }
+    // The mails once there are `count`, or what came within a second.
+    Mails take(std::size_t count) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lock(mails_mutex);
+                if (mails.size() >= count || std::chrono::steady_clock::now() > until) return std::exchange(mails, {});
+            }
+            std::this_thread::yield();
+        }
+    }
 
     void put16(std::uint32_t address, std::uint16_t v) {
         std::uint8_t* p = main_memory(address, 2);
@@ -211,9 +232,15 @@ void adpcm_loop() {
     check(got == expected && host.lines.empty(), "ax adpcm: a looping ADPCM voice renders as before");
 }
 
+Options inline_options() {
+    Options options;
+    options.render_inline = true;
+    return options;
+}
+
 void wii_protocol() {
     FakeHost host;
-    auto m = create_microcode(kAxWiiHash, host);
+    auto m = create_microcode(kAxWiiHash, host, inline_options());
     check(m && std::string(m->name()) == "AX (Wii)", "ax wii: the Wii AX hash selects the model");
     m->start();
     check(host.take() == Mails{{0xDCD10000u, true}}, "ax wii: boots with DCD10000");
@@ -236,7 +263,7 @@ void wii_protocol() {
     m->mail(0x80001000u);
     check(host.take().empty() && host.lines.size() == 1, "ax wii: an unknown resume mail stalls it");
     FakeHost other;
-    auto n = create_microcode(kAxWiiHash, other);
+    auto n = create_microcode(kAxWiiHash, other, inline_options());
     n->start();
     other.take();
     n->mail(0x12345678u);
@@ -278,7 +305,7 @@ void wii_voices() {
     voice(d, 0, 2, 0, 0x0A, 0, 0x100, 0x12345678);
     host.put16(d + 0x10, 0);
 
-    auto m = create_microcode(kAxWiiHash, host);
+    auto m = create_microcode(kAxWiiHash, host, inline_options());
     m->start();
     const auto frame = [&] {
         m->mail(0xBABE0010u);
@@ -301,7 +328,8 @@ void wii_voices() {
 
 // One PCM16 voice mixed into main left at full volume, main right at half with a ramp, and aux A
 // left; aux A goes to the CPU and comes back into main; the output frame is right then left.
-void wii_mix() {
+// Threaded, the results are there once DCD10002 is.
+void wii_mix(bool render_inline) {
     FakeHost host(0x01800000, 0x04000000);
     const std::uint32_t list = 0x1000, init = 0x1100, pb = 0x2000, send = 0x3000, receive = 0x4000;
     const std::uint32_t surround = 0x5000, out = 0x6000, pcm = 0x8000;
@@ -328,10 +356,14 @@ void wii_mix() {
     for (std::uint32_t i = 0; i < 96; ++i) host.put16(pcm + i * 2, static_cast<std::uint16_t>(1000 + i));
     for (std::uint32_t i = 0; i < 3 * 96; ++i) host.put32(receive + i * 4, 100);
 
-    auto m = create_microcode(kAxWiiHash, host);
+    Options options;
+    options.render_inline = render_inline;
+    auto m = create_microcode(kAxWiiHash, host, options);
     m->start();
+    host.take();
     m->mail(0xBABE0028u);
     m->mail(0x80000000u | list);
+    check(host.take(1) == Mails{{0xDCD10002u, true}}, "ax wii mix: the list answers DCD10002");
     bool sent = true, left = true, right = true;
     for (std::uint32_t i = 0; i < 96; ++i) {
         const std::int32_t sample = 1000 + static_cast<std::int32_t>(i);
@@ -371,7 +403,7 @@ void one_voice(FakeHost& host, std::int16_t sample, const std::vector<std::uint1
     host.put32(pb + 0x7A, pcm / 2);
     for (std::uint32_t i = 0; i < 96; ++i) host.put16(pcm + i * 2, static_cast<std::uint16_t>(sample));
     prepare(pb);
-    auto m = create_microcode(kAxWiiHash, host);
+    auto m = create_microcode(kAxWiiHash, host, inline_options());
     m->start();
     m->mail(0xBABE0000u | static_cast<std::uint32_t>(words.size() * 2));
     m->mail(0x80000000u | list);
@@ -424,7 +456,8 @@ int main() {
     adpcm_loop();
     wii_protocol();
     wii_voices();
-    wii_mix();
+    wii_mix(true);
+    wii_mix(false);
     wii_lowpass();
     wii_biquad();
     wii_compressor();
