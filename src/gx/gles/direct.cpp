@@ -620,6 +620,7 @@ struct GlesDirect::Impl {
     // rendering into a texture that pending draws still sample makes the driver wait.
     struct SpareTarget { int width, height; GLuint texture, framebuffer; std::uint64_t frame; };
     std::vector<SpareTarget> spare_targets;
+    std::size_t spare_bytes = 0;
     // Textures made on the GPU from a resident copy, for lookups the copy cannot serve itself:
     // its top-left part (crop), its rows plus memory rows below (extend), its I4/I8 values
     // through a CI palette (palette, with key the palette's hash and the palette texture), or
@@ -1555,8 +1556,8 @@ struct GlesDirect::Impl {
     void materialize(const GlesResidentCopy& c) {
         target.materialize(c);
         ++stats.materialized;
-        retire_texture(c.texture);
-        retire_framebuffer(c.framebuffer);
+        // The readback is queued before any later use of the target.
+        retire_shadowed(c);
         invalidate_pointer(c.destination, c.bytes);
     }
     void materialize(std::map<std::uint32_t, GlesResidentCopy>::iterator it) {
@@ -2074,9 +2075,13 @@ struct GlesDirect::Impl {
     }
     void retire_target(int width, int height, GLuint texture, GLuint framebuffer) {
         spare_targets.push_back({width, height, texture, framebuffer, frame});
-        // Bounded: the oldest spares beyond a few per frame's copies are deleted.
-        if (spare_targets.size() > 48) {
-            retire_texture(spare_targets.front().texture); retire_framebuffer(spare_targets.front().framebuffer);
+        spare_bytes += std::size_t(width) * std::size_t(height) * 4;
+        // Bounded by size, not count: a spare waits two frames before reuse, so a frame's dozens of
+        // small copies and its large compositions must all fit, or each frame deletes and recreates them.
+        while (spare_bytes > (std::size_t{32} << 20) || spare_targets.size() > 512) {
+            const auto& oldest = spare_targets.front();
+            spare_bytes -= std::size_t(oldest.width) * std::size_t(oldest.height) * 4;
+            retire_texture(oldest.texture); retire_framebuffer(oldest.framebuffer);
             spare_targets.erase(spare_targets.begin());
         }
     }
@@ -2136,7 +2141,8 @@ struct GlesDirect::Impl {
         GLuint texture = 0, framebuffer = 0;
         for (auto it = spare_targets.begin(); it != spare_targets.end(); ++it)
             if (it->width == width && it->height == height && it->frame + 2 <= frame) {
-                texture = it->texture; framebuffer = it->framebuffer; spare_targets.erase(it); break;
+                texture = it->texture; framebuffer = it->framebuffer; spare_bytes -= std::size_t(width) * std::size_t(height) * 4;
+                spare_targets.erase(it); break;
             }
         if (!texture) {
             texture = take(Kind::texture); framebuffer = take(Kind::framebuffer);
