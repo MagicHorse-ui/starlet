@@ -280,7 +280,7 @@ not stop the store: the files are what matter there.
 (VerifyID inverted), its files replace same-named ones in the folder, and the folder keeps its own
 identity. A card formatted on the device carries a new format time with the same flash ID.
 
-### Adopting it in an EXI card model (gc-recomp)
+### Adopting it in an EXI card model (gekko-recomp)
 
 1. Per slot, a `Folder(folder_for(saves, region, slot), slot, console, size)`;
    `console.flash_id[slot]` and `flash_id_check` go into the IPL SRAM model.

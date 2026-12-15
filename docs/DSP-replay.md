@@ -18,7 +18,7 @@ from what the replay already holds. Each step (the model's work between two CPU 
 the ranges the model touched and the bytes it changed. Recordings hold game data: keep them in
 `.agents/`, never in git.
 
-gc-recomp records with `GCRT_DSP_RECORD=FILE`; while recording, its JAudio model renders on the CPU
+gekko-recomp records with `GCRT_DSP_RECORD=FILE`; while recording, its JAudio model renders on the CPU
 thread so each step's work falls between the CPU events that bound it. A recording host sets
 `Options::full_reads`, so the record holds every word the microcode reads: Luigi's Mansion's model
 otherwise reads only the first two words of a voice block the microcode skips.
@@ -77,7 +77,7 @@ not spread. `MATCH` means bit-exact on all of these; `--dump-steps FILE` writes 
 
 ## Closed loop
 
-gc-recomp can run the game against the LLE instead of its model (`GCRT_DSP_LLE=ROM_DIR`, built
+gekko-recomp can run the game against the LLE instead of its model (`GCRT_DSP_LLE=ROM_DIR`, built
 with `GC_DSP_LLE=ON`), so the CPU answers the microcode itself. `GCRT_DSP_COMPARE=FILE` also runs
 the model on the same CPU input and writes one line per render command: mails, interrupts and
 output words that differ. This avoids the open-loop limit above.
@@ -97,7 +97,7 @@ Luigi's Mansion (GLME01, microcode 64d75375):
 - The microcode prepares each sub-frame (effect-ring reads included) before it waits for that
   sub-frame's mail, so the model reads the ring in the step before the render.
 - Boot: Dolphin's DSP starts with the init bit set, and the OS's audio init code
-  (`__OSInitAudioSystem`) mails 0x80544348 before the boot ROM's 0x8071FEED; gc-recomp records both.
+  (`__OSInitAudioSystem`) mails 0x80544348 before the boot ROM's 0x8071FEED; gekko-recomp records both.
 - Open loop, 45 s from boot to the title (`GCRT_DSP_RECORD`): `MATCH`, 2572 mails, 17,969
   interrupts, 491,589,428 bytes checked.
 - Closed loop, 45 s: 0 differ in 2569 mails, 17,962 interrupts, 2,873,920 output words and
@@ -111,7 +111,7 @@ Super Mario Sunshine (GMSE01, microcode 9a483303), source port `SMS_DSP_RECORD`:
   block that takes exactly the remaining samples takes the end path.
 - Open loop, 360 s through the title, file select and a stage load into Bianco Hills: `MATCH`,
   305,480 mails, 162,922 interrupts, 1,143,393,120 bytes checked.
-- gc-recomp closed loop, 120 s: 0 differ in 102,499 mails, 54,666 interrupts and 7,652,960
+- gekko-recomp closed loop, 120 s: 0 differ in 102,499 mails, 54,666 interrupts and 7,652,960
   output words.
 
 The Wind Waker (`TWW_DSP_RECORD`, 150 s) and Pikmin 2 (`P2_DSP_RECORD`, 200 s), later JASystem

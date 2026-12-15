@@ -10,7 +10,7 @@ and never changes volume, mute, mixer, clock or controller settings. Production 
 `AudioOutput` opens the default device at the port's rate, s16 stereo, asking for a 512-frame
 buffer (firmware often grants more). SDL converts to whatever the device plays; the port's
 samples reach SDL unchanged. Galaxy and Pikmin 2 play the console's 32028 and 48043 Hz
-(32028.5 and 48043 Hz rounded), gc-recomp the nominal 32000 and 48000 Hz.
+(32028.5 and 48043 Hz rounded), gekko-recomp the nominal 32000 and 48000 Hz.
 
 Frames travel through a lock-free single-producer, single-consumer ring (`audio_ring.hpp`) to
 SDL's callback. Storage is a power of two, so a frame's slot survives the wrap of the 32-bit
@@ -29,7 +29,7 @@ Two ways to feed it:
   The port's model keeps its own waits and repeats (the DMA replaying a buffer the game was late
   to refill).
 - `open_push(rate, buffer_ms)` takes frames from the port's thread through `write()`, as
-  gc-recomp's AI DMA produces them. The ring holds `buffer_ms` (120 ms by default, at least the
+  gekko-recomp's AI DMA produces them. The ring holds `buffer_ms` (120 ms by default, at least the
   start level plus four slices); a write that does not fit is dropped whole and counts in
   `dropped_writes` and `dropped_frames`, which bounds latency when the game runs ahead.
 
@@ -101,7 +101,7 @@ Control stick: `gate_radius` 87, `range` 72, `gate_corner` 40. C-stick: 74, 59, 
 
 The ports' layouts, reproduced in `tests/host/pad_tests.cpp` against transcriptions of their code:
 
-| | Pikmin 2 | gc-recomp |
+| | Pikmin 2 | gekko-recomp |
 |--|--|--|
 | Face buttons | printed labels: A east, B south, X north, Y west | GameCube places: A south, B west, X east, Y north |
 | L, R | shoulders | L: left shoulder or trigger; R: right trigger |
@@ -110,7 +110,7 @@ The ports' layouts, reproduced in `tests/host/pad_tests.cpp` against transcripti
 | Analog L, R | 255 while pressed | trigger axis; L also 255 while pressed |
 | Sticks | radial, dead zone 8000, rescaled, 32767 full, main 72, C 59 | axial, dead zone 3932, not rescaled, 32768 full, 100 |
 
-gc-recomp rounds `128 + x * 100`, so where `x * 100` is exactly -n.5 (a deflection of 4096,
+gekko-recomp rounds `128 + x * 100`, so where `x * 100` is exactly -n.5 (a deflection of 4096,
 12288, 20480 or 28672 to the left or down) its byte is one higher than 128 plus Starlet's signed
 value; every other value matches.
 

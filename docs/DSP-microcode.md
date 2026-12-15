@@ -61,11 +61,11 @@ recorder and a host that inspects data memory at `checkpoint` need it.
 ## Accuracy
 
 The models follow the console microcode as Dolphin's DSP LLE runs it. Luigi's Mansion's model is
-bit-exact in gc-recomp's closed loop (`GCRT_DSP_LLE` with `GCRT_DSP_COMPARE`, docs/DSP-replay.md):
+bit-exact in gekko-recomp's closed loop (`GCRT_DSP_LLE` with `GCRT_DSP_COMPARE`, docs/DSP-replay.md):
 mails, interrupts, output and every DMA word match over 45 s from boot to the title. Sunshine's
 model is bit-exact the same way over 120 s from boot with Start and A pressed, sound from 6 s on:
 102,604 mails, 54,722 interrupts, 7.66 million output words and 58 million voice and other DMA
-words. Animal Crossing's model is bit-exact over the 8 s from boot that gc-recomp runs, with 5 voices: 483
+words. Animal Crossing's model is bit-exact over the 8 s from boot that gekko-recomp runs, with 5 voices: 483
 frames, 539,840 output and 243,456 voice words. Twilight Princess's model is bit-exact over 150 s from
 boot in real time (in virtual time the LLE stalls the game before its first command), with 1,729
 voices: 118,939 mails, 63,434 interrupts, 8.88 million output and 46.9 million voice and other
