@@ -1,6 +1,6 @@
 #include "shaders.hpp"
 
-#include "starlet/gx/decoder.hpp"
+#include "starlet/gx/efb_clear.hpp"
 #include "starlet/gx/gles/program_builder.hpp"
 #include "starlet/gx/gles/program_cache.hpp"
 #include "starlet/gx/gles/renderer.hpp"
@@ -22,23 +22,16 @@ using namespace starlet::gx;
 
 namespace {
 
-struct NoMemory final : MemoryReader {
-    bool copy(std::uint32_t, std::uint8_t*, std::size_t) override { return false; }
-};
-struct NoSink final : CommandSink {
-    bool draw(const State&, const Draw&, MemoryReader&) override { return true; }
-    bool bp_write(const State&, std::uint8_t, std::uint32_t) override { return true; }
-    bool invalidate_vertices() override { return true; }
-};
-
-// GX state whose pixel format (BP 0x43) is RGBA6_Z24 or RGB8_Z24.
-State pixel_state(EfbLayout efb, bool rgba6) {
-    NoMemory memory;
-    NoSink sink;
-    Decoder decoder(memory, sink, {}, efb);
-    const std::uint8_t write[] = {0x61, 0x43, 0, 0, std::uint8_t(rgba6 ? 1 : 0)};
-    decoder.feed({write, sizeof write});
-    return decoder.state();
+EfbClear efb_clear(EfbLayout efb, bool rgba6, RasterRect rectangle, std::array<std::uint8_t, 4> color) {
+    EfbClear c;
+    c.efb = efb;
+    c.rectangle = rectangle;
+    c.rgba6 = c.alpha_write = rgba6;
+    c.color_write = true;
+    for (auto& channel : color) channel = rgba6 ? std::uint8_t((channel & 0xfc) | channel >> 6) : channel;
+    if (!rgba6) color[3] = 255;
+    c.tile.fill(color);
+    return c;
 }
 
 class Check {
@@ -204,8 +197,7 @@ private:
     }
     // A whole-EFB clear in the given pixel format: a format change reinterprets the EFB.
     void clear(bool rgba6, bool constant) {
-        const auto state = pixel_state(efb_, rgba6);
-        auto plan = plan_efb_clear(state, 0, 0, EfbLayout::width, efb_.height, {40, 80, 120, 255});
+        auto plan = efb_clear(efb_, rgba6, {0, 0, EfbLayout::width, efb_.height}, {40, 80, 120, 255});
         if (!constant) plan.tile[1] = {200, 10, 10, 255};
         renderer_->clear_efb(plan);
         rgba6_ = rgba6;
@@ -223,9 +215,10 @@ private:
                     renderer_->peek_color(10, 10);
                 });
         efb_step("partial and strip clear", [&] {
-            const auto state = pixel_state(efb_, false);
-            renderer_->clear_efb(plan_efb_clear(state, 32, 32, 64, 64, {1, 2, 3, 4}));
-            renderer_->clear_efb(plan_efb_clear(state, 0, efb_.height - 8, 64, 32, {5, 6, 7, 8}));
+            renderer_->clear_efb(efb_clear(efb_, false, {32, 32, 64, 64}, {1, 2, 3, 4}));
+            auto across = efb_clear(efb_, false, {0, 0, 64, 8}, {5, 6, 7, 8});
+            across.strip_rectangle = {0, EfbLayout::rows - efb_.height - 24, 64, 24};
+            renderer_->clear_efb(across);
             renderer_->peek_depth(40, 40);
         });
         const std::array<std::array<unsigned, 3>, 3> filters = {{{0, 64, 0}, {21, 22, 21}, {8, 40, 16}}};
@@ -242,6 +235,7 @@ private:
                         d.height = full ? efb_.height : 64;
                         d.stride = EfbLayout::width * 2;
                         d.filter = f;
+                        d.clamp_top = d.clamp_bottom = true;
                         d.rgba6 = rgba6;
                         renderer_->copy_display(d, memory_.get(), size_);
                         FramebufferView view;
