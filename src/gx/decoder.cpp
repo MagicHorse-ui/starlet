@@ -103,12 +103,11 @@ bool Decoder::load_palette(std::uint32_t control) {
         return fail(Error::invalid_input, "GX TLUT load exceeds palette memory or generation range");
     }
     std::vector<std::uint8_t> bytes(size);
-    // The source is 21 bits of 32-byte units; the console ignores register bits 21-23.
     if (palette_source_) {
         if (palette_source_->size < size || (size && !palette_source_->data))
             return fail(Error::invalid_input, "host TLUT is smaller than its load");
         std::copy_n(palette_source_->data, size, bytes.data());
-    } else if (size && !read_memory((state_.bp_[0x64] & 0x1fffff) << 5, bytes.data(), size)) {
+    } else if (size && !read_memory((state_.bp_[0x64] & (limits_.wii ? 0xffffffu : 0x1fffffu)) << 5, bytes.data(), size)) {
         return false;
     }
     const auto generation = ++state_.palette_generation_;

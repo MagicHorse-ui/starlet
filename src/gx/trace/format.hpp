@@ -216,12 +216,13 @@ template <std::size_t N> void get_bits(Reader& r, std::bitset<N>& b) {
 }
 inline void put(Writer& w, const Limits& l) {
     w.u64(l.max_command_bytes); w.u64(l.max_display_list_bytes); w.u64(l.max_expanded_bytes); w.u64(l.max_commands);
-    w.u32(l.max_display_list_depth); w.u8(l.merge_primitives);
+    w.u32(l.max_display_list_depth); w.u8(l.merge_primitives | l.wii << 1);
     put_bits(w, l.host_opcodes); put_bits(w, l.filtered_bp); put_bits(w, l.dropped_bp);
 }
 inline void get(Reader& r, Limits& l) {
     l.max_command_bytes = r.u64(); l.max_display_list_bytes = r.u64(); l.max_expanded_bytes = r.u64(); l.max_commands = r.u64();
-    l.max_display_list_depth = r.u32(); l.merge_primitives = r.u8();
+    l.max_display_list_depth = r.u32(); const auto flags = r.u8();
+    l.merge_primitives = flags & 1; l.wii = flags >> 1 & 1;
     get_bits(r, l.host_opcodes); get_bits(r, l.filtered_bp); get_bits(r, l.dropped_bp);
 }
 

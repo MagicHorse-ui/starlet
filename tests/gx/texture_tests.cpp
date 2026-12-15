@@ -12,7 +12,7 @@ void ok(const TextureResult& result) { check(static_cast<bool>(result), result.m
 struct Memory : MemoryReader {
     std::vector<std::uint8_t> image;
     std::vector<std::uint8_t> tlut;
-    std::uint32_t image_token = 0x12000000;
+    std::uint32_t image_token = 0x12000000, tlut_address = 0x2000;
     unsigned calls = 0;
     std::size_t last_size = 0;
     bool fail = false, throws = false, borrow = false, short_view = false;
@@ -25,7 +25,7 @@ struct Memory : MemoryReader {
     bool copy(std::uint32_t address, std::uint8_t* dest, std::size_t size) override {
         ++calls; last_size = size;
         if (throws) throw std::runtime_error("provider exception");
-        const auto* src = address == image_token ? &image : address == 0x2000 ? &tlut : nullptr;
+        const auto* src = address == image_token ? &image : address == tlut_address ? &tlut : nullptr;
         if (fail) { if (size) dest[0] = 0xff; return false; }
         if (!src || size > src->size()) return false;
         std::copy_n(src->data(), size, dest);
@@ -38,9 +38,10 @@ struct Sink : CommandSink {
     bool invalidate_vertices() override { return true; }
 };
 struct Test {
+    explicit Test(Limits limits = {}) : decoder(memory,sink,limits) {}
     Memory memory;
     Sink sink;
-    Decoder decoder{memory,sink};
+    Decoder decoder;
     void bp(unsigned reg, std::uint32_t value) {
         check(static_cast<bool>(decoder.write_u8(0x61)), "BP opcode");
         check(static_cast<bool>(decoder.write_u32((reg << 24) | value)), "BP payload");
@@ -212,6 +213,17 @@ void palettes() {
     sparse.bp(0x98,1023);sparse.memory.image[0]=0x3f;sparse.memory.image[1]=0xff;
     error(sparse.capture(),TextureError::palette_read);
 }
+// BP 0x64 for a palette in MEM2, at 0x10002000.
+void wii_palettes() {
+    for (const bool wii : {false,true}) {
+        Limits limits; limits.wii=wii;
+        Test t(limits); t.memory.tlut_address=wii ? 0x10002000 : 0x2000;
+        t.memory.tlut.assign(32,0); t.memory.tlut[1]=0x34; t.setup(8,8,8); t.memory.image.assign(32,0);
+        t.bp(0x98,0); t.bp(0x64,0x10002000>>5); t.bp(0x65,1u<<10);
+        const auto image=t.capture(); ok(image);
+        pixel(*image.snapshot,0,0,{0x34,0x34,0x34,0});
+    }
+}
 void mipmaps_and_samplers() {
     for (unsigned map=0;map<8;++map) {
         Test t; t.setup(1,16,8,map,1u|(2u<<2)|16u|(6u<<5)|(0xf0u<<9)|(2u<<19)|(1u<<21),16u|(56u<<8));
@@ -347,7 +359,7 @@ void row_decode() {
 }
 int main() {
     static_assert(std::is_same_v<decltype(TextureResult{}.snapshot),std::shared_ptr<const TextureSnapshot>>);
-    try { content_cache(false);content_cache(true);cache_across_maps_and_eviction();direct_formats();tiling_and_padding();palettes();mipmaps_and_samplers();sampler_boundaries();compression();failures_and_ownership();host_extents();row_decode(); }
+    try { content_cache(false);content_cache(true);cache_across_maps_and_eviction();direct_formats();tiling_and_padding();palettes();wii_palettes();mipmaps_and_samplers();sampler_boundaries();compression();failures_and_ownership();host_extents();row_decode(); }
     catch(const std::exception& e){std::cerr<<"GX texture test failed: "<<e.what()<<'\n';return 1;}
     std::cout<<"GX texture formats, tiling, mipmaps, palettes, sampler, ownership and limits passed\n";
     return 0;

@@ -142,6 +142,8 @@ struct Limits {
     // Hands back-to-back triangle primitives to the sink as one Draw (see Draw::runs).
     // Enable only for sinks that read runs.
     bool merge_primitives = false;
+    // A Wii's GX: TLUT loads take all 24 bits of BP 0x64 and reach MEM2. A GameCube ignores the top three.
+    bool wii = false;
     // Opcodes of a host's own commands, each handed whole to CommandSink::host_command.
     std::bitset<256> host_opcodes;
     // BP addresses whose stream writes pass through CommandSink::filter_bp first.
@@ -191,7 +193,7 @@ public:
     // as a BP change, as the image register it widens is one.
     void set_texture_extent(std::uint8_t map, TextureExtent extent);
     // Host extension: a TLUT load (BP 0x65 control word) that reads its palette from palette
-    // instead of the address in BP 0x64, whose 21 bits reach only 64 MiB. Same position rules
+    // instead of the address in BP 0x64, whose 21 bits reach only 64 MiB on a GameCube. Same position rules
     // as inject; palette must hold at least the load's size.
     Status load_tlut(std::uint32_t control, ByteView palette);
 
