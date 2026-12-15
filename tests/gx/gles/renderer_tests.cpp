@@ -3,6 +3,7 @@
 #include "jfw_clear_fixture.hpp"
 #include <GLES3/gl31.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <iostream>
 #include <mutex>
@@ -2495,6 +2496,32 @@ void host_thread_submission() {
     const auto s = renderer->stats().direct;
     check(s.draws == 3 && fake::draws > before, "draws recorded here are submitted on the host thread");
 }
+// The recording thread waits once queued_tasks GL tasks are pending.
+void queued_task_limit() {
+    for (const std::size_t limit : {2, 6}) {
+        GlesLimits limits; limits.direct.shading = DirectShading::fast; limits.queued_tasks = limit;
+        HostThread host; std::unique_ptr<GlesRenderer> renderer; std::atomic<std::size_t> posted{0};
+        host.run([&] {
+            renderer = std::make_unique<GlesRenderer>(limits);
+            renderer->start_submission_on([&](std::function<void()> task) { ++posted; host.post(std::move(task)); });
+        });
+        std::promise<void> gate;
+        host.post([held = gate.get_future().share()] { held.wait(); });
+        posted = 0;
+        auto recording = std::async(std::launch::async, [&] {
+            renderer->adopt_thread();
+            for (unsigned i = 0; i < 12; ++i) renderer->end_frame();
+            renderer->stop_submission();
+        });
+        const bool waited = recording.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout;
+        const std::size_t held = posted;
+        gate.set_value();
+        recording.get();
+        renderer->adopt_thread(); // Only the owner may destroy the renderer.
+        renderer.reset();
+        check(waited && held == limit && posted == 12, "recording waits at the queue limit");
+    }
+}
 void shared_depth_snapshots() {
     GlesLimits limits; limits.direct.shading = DirectShading::fast;
     GlesRenderer renderer(limits); Fixture f; const auto command = f.command();
@@ -3234,7 +3261,7 @@ int main() {
         direct_guard_band_discard();
         direct_indexed_clip_culling();
         direct_submission_thread(); direct_texture_copy_readback();
-        host_thread_submission();
+        host_thread_submission(); queued_task_limit();
         host_bloom();
         offscreen_pass();
         shared_depth_snapshots();

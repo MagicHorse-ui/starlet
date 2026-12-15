@@ -24,6 +24,9 @@ struct GlesLimits {
     std::size_t texture_bytes = 32 * 1024 * 1024;
     std::size_t programs = 128;
     std::size_t textures = 128;
+    // GL tasks the recording thread may queue before it waits. A deeper queue raises throughput in
+    // copy-heavy scenes and, when the GL thread stalls, input latency.
+    std::size_t queued_tasks = 32;
     VertexCacheLimits geometry;
     GlesDirectLimits direct;
 };
