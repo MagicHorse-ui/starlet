@@ -14,6 +14,13 @@ float as_float(std::uint32_t word) {
     std::memcpy(&value, &word, sizeof value);
     return value;
 }
+// GX clamps each pixel's depth to 24 bits, GL the range's ends. Both give the same when the range
+// ends just past [0,1] (Freezeflame's star select: 1.00001) or lies wholly on one side of it.
+bool depth_range_fits(float near_depth, float far_depth) {
+    constexpr float slack = 1.0f / 256;
+    const auto [low, high] = std::minmax({near_depth, far_depth});
+    return (low >= -slack && high <= 1 + slack) || low >= 1 || high <= 0;
+}
 bool integral_int(double value) {
     return std::isfinite(value) && std::trunc(value) == value &&
         value >= std::numeric_limits<int>::min() && value <= std::numeric_limits<int>::max();
@@ -157,10 +164,7 @@ GlesRasterResult plan_gles_raster(const RasterSnapshot& r, bool rgba6_copy, Guar
         return reject("GLES requires RGB8/RGBA6 with linear Z encoding");
     float far_depth = r.viewport.xf[5]/16777216.0f;
     float near_depth = far_depth-r.viewport.xf[2]/16777216.0f;
-    // GX clamps each depth to 24 bits, so a range just past [0,1] (Freezeflame's star
-    // select ends at 1.00001) clamps the same; GL clamps the whole range instead.
-    constexpr float slack = 1.0f / 256;
-    if ((r.z_mode & ~0x1fu) || near_depth<-slack || near_depth>1+slack || far_depth<-slack || far_depth>1+slack)
+    if ((r.z_mode & ~0x1fu) || ((r.z_mode & 1) && !depth_range_fits(near_depth, far_depth)))
         return reject("unsupported GX depth mode or viewport depth range");
     near_depth = std::clamp(near_depth, 0.0f, 1.0f);
     far_depth = std::clamp(far_depth, 0.0f, 1.0f);
@@ -241,6 +245,9 @@ GlesRasterResult plan_gles_raster_fast(const RasterSnapshot& r, GuardBand guard_
         }
     }
     p.fog = plan_fog(r);
+    const float far_depth = r.viewport.xf[5]/16777216.0f;
+    if (p.fog.type && !depth_range_fits(far_depth-r.viewport.xf[2]/16777216.0f, far_depth))
+        return reject("fog over an unsupported viewport depth range");
     if (p.fog.type == 1 || p.fog.type == 3) return reject("unknown GX fog type");
     return planned;
 }

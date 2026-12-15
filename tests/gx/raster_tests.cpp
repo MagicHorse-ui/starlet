@@ -100,7 +100,15 @@ void depth() {
     Fixture f;f.xf(0x101c,8388608);f.xf(0x101f,12582912);
     auto captured=f.capture();auto plan=plan_gles_raster(*captured.snapshot);
     check(bool(plan) && plan.plan.depth_range==std::array<float,2>{{.25f,.75f}},"original viewport depth units map to normalized near/far");
-    f.xf(0x101f,33554432);captured=f.capture();check(!plan_gles_raster(*captured.snapshot),"out-of-range depth viewport rejected");
+    const auto ranged=[](unsigned mode,float scale,float far_depth,bool fog) {
+        Fixture g;g.bp(0x40,mode);g.xf(0x101c,scale);g.xf(0x101f,far_depth);if(fog)g.bp(0xf1,2u<<21);
+        return plan_gles_raster_fast(*g.capture().snapshot);
+    };
+    check(!ranged(7,25165824,33554432,false),"a tested depth range partly past the maximum is rejected");
+    check(ranged(7,8388608,33554432,false).plan.depth_range==std::array<float,2>{{1.f,1.f}},"a range past the maximum is all farthest");
+    check(ranged(7,8388608,-8388608,false).plan.depth_range==std::array<float,2>{{0.f,0.f}},"a range below zero is all nearest");
+    check(bool(ranged(6,25165824,33554432,false)),"an untested depth range does not matter");
+    check(!ranged(6,25165824,33554432,true),"fog reads the depth range without a depth test");
     // Freezeflame's star select: far just past the 24-bit maximum clamps like GX's per-pixel depth.
     f.xf(0x101c,16777200);f.xf(0x101f,16777400);captured=f.capture();plan=plan_gles_raster(*captured.snapshot);
     check(bool(plan) && plan.plan.depth_range[1]==1.0f && plan.plan.depth_range[0]>0 && plan.plan.depth_range[0]<1e-4f,
