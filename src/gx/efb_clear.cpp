@@ -1,6 +1,7 @@
 #include "starlet/gx/efb_clear.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -36,12 +37,19 @@ EfbClear plan_efb_clear(const State& state, int x, int y, int width, int height,
     reject((r.field_mask & 3) != 3, "field", r.field_mask);
     reject(r.texture_field_mode & 1, "texfield", r.texture_field_mode);
     reject(r.line_point & (1u<<22), "linepoint", r.line_point);
-    // Range adjustment only scales fog. J3D materials leave it on and GXSetFog(GX_FOG_NONE) keeps it.
-    reject(r.fog[9] & (7u<<21), "fog", r.fog[9]);
+    const auto fog = plan_fog(r);
+    reject(fog.type == 1 || fog.type == 3, "fog", r.fog[9]);
     reject(r.color_mode & ((1u<<0)|(1u<<1)|(1u<<11)), "blend", r.color_mode);
     reject(r.destination_alpha & ~0x1ffu, "dstalpha", r.destination_alpha);
     if (!rejected.empty())
         throw std::runtime_error("unsupported native MainLoop EFB clear state:" + rejected);
+    // The quad draws with the fog the last material left on, at the far plane its Z texture writes.
+    // Range adjustment varies by column; a clear has one color, the center column's.
+    if (fog.type) {
+        const float factor = fog_factor(fog, 0xffffff / 16777216.0f);
+        for (unsigned c=0;c<3;++c)
+            color[c] = static_cast<std::uint8_t>(std::lround(color[c] + (fog.color[c]*255 - color[c])*factor));
+    }
     EfbClear result;
     result.efb = state.efb();
     const int left = std::max(x, r.scissor.x), bottom = std::max(efb_height-y-height, r.scissor.y);

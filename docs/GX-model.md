@@ -231,7 +231,7 @@ Mali validation covers all eight comparisons, depth-write masks, disabled compar
 
 `plan_efb_clear` describes a full-screen clear for a port that replaces a game's clear quad (a constant colour with an ALWAYS depth compare writing the far plane) with `EfbClearBackend::clear_efb`. It does not replace arbitrary GX draws and adds no depth-tested draw, copy, XFB or VI support.
 
-- Admitted: original 640x456, non-AA, linear Z24, full viewport, no fog, noninterlaced. The plan keeps the RGB/alpha masks and intersects the quad with the current scissor.
+- Admitted: original 640x456, non-AA, linear Z24, full viewport, noninterlaced. The plan keeps the RGB/alpha masks and intersects the quad with the current scissor. Fog a game leaves on mixes the fog color into the clear at the far plane, as the quad's Z texture feeds fog; range adjustment uses the center column's factor.
 - RGB8 ignores alpha writes and dithering (manual p127 limits color dithering to reduced-precision formats and enables it by default in GXInit). RGBA6 uses that manual's screen-aligned Bayer arithmetic with the `candidate_v1` alpha reduction and six-bit expansion from Pixel arithmetic above.
 - EFB format reinterpretation is not implemented in the clear: format changes need a full replacement clear; partial or masked format changes are rejected before GL work.
 - Depth clears to 0xffffff, which is GLES depth 1. The GLES backend uses one masked, scissored color/depth clear when the output is constant; a screen-aligned shader handles non-constant dither patterns after a depth clear.

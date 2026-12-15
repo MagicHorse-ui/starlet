@@ -133,5 +133,8 @@ GlesRasterResult plan_gles_raster(const RasterSnapshot&, bool rgba6_copy = false
 // admit copy, no-op and clear only. Constant alpha is written by the fragment stage; see premultiply.
 GlesRasterResult plan_gles_raster_fast(const RasterSnapshot&, GuardBand = GuardBand::reject,
                                        FractionalViewport = FractionalViewport::reject);
+GlesRasterPlan::Fog plan_fog(const RasterSnapshot&);
+// The fog factor at window depth z in the center column, as fast_fog_glsl computes it.
+float fog_factor(const GlesRasterPlan::Fog&, float z);
 
 } // namespace starlet::gx

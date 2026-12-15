@@ -187,10 +187,21 @@ void frame_clear_leftovers() {
     check(planned.rectangle.width == expected.rectangle.width && planned.rectangle.height == expected.rectangle.height &&
           planned.tile == expected.tile && planned.rgba6 && planned.alpha_write == expected.alpha_write,
           "leftover range adjustment and coplanar mode clear the same");
-    f.bp(0xf1, 2u << 21);
+    // Freezeflame leaves linear fog on (BP F1 = 43be36). An A of 1 with B at the far plane fogs it fully.
+    f.bp(0xee, 127u << 11); f.bp(0xef, 0x800000); f.bp(0xf0, 1); f.bp(0xf1, 0x43be36); f.bp(0xf2, 0x80c0ff);
+    const auto tile = [&] { return plan_efb_clear(f.decoder.state(), 0, 0, 640, 456, color).tile; };
+    Fixture fogged; jfw_clear_efb(fogged, color, true);
+    check(tile() == plan_efb_clear(fogged.decoder.state(), 0, 0, 640, 456, {{0x80, 0xc0, 0xff, 0xff}}).tile,
+          "fog at the far plane clears to the fog color");
+    f.bp(0xef, 0xffffff); f.bp(0xf0, 1); f.bp(0xf1, (2u << 21) | (1u << 19) | (127u << 11)); // C = -1: always full.
+    check(tile() == plan_efb_clear(fogged.decoder.state(), 0, 0, 640, 456, {{0x80, 0xc0, 0xff, 0xff}}).tile, "negative C");
+    // A = 1/4 over B - z / 2 = 1/2 is half fogged.
+    f.bp(0xee, 125u << 11); f.bp(0xf1, 2u << 21);
+    check(tile() == plan_efb_clear(fogged.decoder.state(), 0, 0, 640, 456, {{0x50, 0x80, 0xb0, 0xff}}).tile, "partial fog blends");
+    f.bp(0xf1, 1u << 21);
     try {
-        plan_efb_clear(f.decoder.state(), 0, 0, 640, 456, color);
-        check(false, "active fog is rejected");
+        tile();
+        check(false, "unknown fog types are rejected");
     } catch (const std::runtime_error& e) {
         check(has(e.what(), " fog=") && !has(e.what(), "gen="), "only the fog register is named");
     }

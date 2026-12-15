@@ -240,24 +240,41 @@ GlesRasterResult plan_gles_raster_fast(const RasterSnapshot& r, GuardBand guard_
             p.alpha_factors = 2;
         }
     }
-    auto& fog = p.fog;
-    fog.type = static_cast<std::uint8_t>((r.fog[9] >> 21) & 7);
-    if (fog.type == 1 || fog.type == 3) return reject("unknown GX fog type");
-    if (fog.type) {
-        // a and c are 20-bit floats: the sign, exponent and top 11 mantissa bits of a binary32.
-        const auto float20 = [](std::uint32_t v) {
-            const std::uint32_t bits = ((v >> 19) & 1) << 31 | ((v >> 11) & 0xff) << 23 | (v & 0x7ff) << 12;
-            float f; std::memcpy(&f, &bits, sizeof f); return f;
-        };
-        fog.orthographic = (r.fog[9] >> 20) & 1;
-        fog.parameters = {float20(r.fog[6]), float((r.fog[7] & 0xffffff) / 16777216.0),
-                          std::ldexp(1.0f, -int(r.fog[8] & 0x1f)), float20(r.fog[9])};
-        fog.color = {((r.fog[10] >> 16) & 0xff) / 255.0f, ((r.fog[10] >> 8) & 0xff) / 255.0f, (r.fog[10] & 0xff) / 255.0f};
-        fog.range = (r.fog[0] >> 10) & 1;
-        fog.center = float(int(r.fog[0] & 0x3ff) - 342);
-        for (unsigned i = 0; i < 10; ++i) fog.table[i] = ((r.fog[1 + i / 2] >> (i % 2 ? 12 : 0)) & 0xfff) / 256.0f;
-    }
+    p.fog = plan_fog(r);
+    if (p.fog.type == 1 || p.fog.type == 3) return reject("unknown GX fog type");
     return planned;
+}
+
+GlesRasterPlan::Fog plan_fog(const RasterSnapshot& r) {
+    GlesRasterPlan::Fog fog;
+    fog.type = static_cast<std::uint8_t>((r.fog[9] >> 21) & 7);
+    if (!fog.type) return fog;
+    // a and c are 20-bit floats: the sign, exponent and top 11 mantissa bits of a binary32.
+    const auto float20 = [](std::uint32_t v) {
+        return as_float(((v >> 19) & 1) << 31 | ((v >> 11) & 0xff) << 23 | (v & 0x7ff) << 12);
+    };
+    fog.orthographic = (r.fog[9] >> 20) & 1;
+    fog.parameters = {float20(r.fog[6]), float((r.fog[7] & 0xffffff) / 16777216.0),
+                      std::ldexp(1.0f, -int(r.fog[8] & 0x1f)), float20(r.fog[9])};
+    fog.color = {((r.fog[10] >> 16) & 0xff) / 255.0f, ((r.fog[10] >> 8) & 0xff) / 255.0f, (r.fog[10] & 0xff) / 255.0f};
+    fog.range = (r.fog[0] >> 10) & 1;
+    fog.center = float(int(r.fog[0] & 0x3ff) - 342);
+    for (unsigned i = 0; i < 10; ++i) fog.table[i] = ((r.fog[1 + i / 2] >> (i % 2 ? 12 : 0)) & 0xfff) / 256.0f;
+    return fog;
+}
+
+float fog_factor(const GlesRasterPlan::Fog& fog, float z) {
+    const auto& [a, b, shift, c] = fog.parameters;
+    const float depth = fog.orthographic ? a * z : a / std::max(b - z * shift, 1e-9f);
+    const float x = std::clamp(depth - c, 0.0f, 1.0f);
+    switch (fog.type) {
+    case 2: return x;
+    case 4: return 1 - std::exp2(-8 * x);
+    case 5: return 1 - std::exp2(-8 * x * x);
+    case 6: return std::exp2(-8 * (1 - x));
+    case 7: return std::exp2(-8 * (1 - x) * (1 - x));
+    default: return 0;
+    }
 }
 
 } // namespace starlet::gx
