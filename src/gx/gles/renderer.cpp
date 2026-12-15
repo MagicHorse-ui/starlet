@@ -852,6 +852,8 @@ void main(){
         std::function<void(std::function<void()>)> post;
     } submission;
     std::function<void()> swap;
+    // At 32 the recording thread blocked while the GL thread sat idle (H700, NSMBW copy-heavy scenes).
+    static constexpr std::size_t queue_limit = 64;
     // keeps_clears: the task only swaps attachments or settles the waiting clears it reads itself,
     // so they stay for the work after it.
     void execute(std::function<void()> op, bool wait, bool keeps_clears = false) {
@@ -863,7 +865,7 @@ void main(){
         // Bounded lag: the recording thread runs at most a few segments ahead.
         {
             sync_stats::Wait blocked("gl-queue-full");
-            q.done.wait(lock, [&] { return (q.post ? q.submitted - q.completed : q.queue.size()) < 32 || q.failure; });
+            q.done.wait(lock, [&] { return (q.post ? q.submitted - q.completed : q.queue.size()) < queue_limit || q.failure; });
         }
         if (q.failure) std::rethrow_exception(q.failure);
         if (sync_stats::enabled()) {
