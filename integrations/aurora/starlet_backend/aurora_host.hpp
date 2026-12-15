@@ -5,6 +5,7 @@
 #include "aurora_commands.hpp"
 
 #include "dolphin/os/internal.hpp"
+#include "gfx/frame.hpp"
 #include "gx/fifo.hpp"
 #include "gx/gx.hpp"
 #include "internal.hpp"

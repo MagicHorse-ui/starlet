@@ -740,6 +740,8 @@ static void present_frame(Backend& b) {
         if (!std::exchange(reported, true)) {
           Log.error("Starlet could not swap the window: {}", SDL_GetError());
         }
+      } else {
+        gfx::after_present();
       }
       ++b.presented;
     } catch (const std::exception& e) {
