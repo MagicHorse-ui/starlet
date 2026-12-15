@@ -102,7 +102,7 @@ void formats() {
         const bool depth_format = format == 1 || format == 3 || format == 6 || (format >= 8 && format <= 12);
         TextureCopy p;
         p.format = format; p.half_scale = half; p.rgba6 = rgba6;
-        p.luminance = format == 0 || (format == 1 && variant != 2); p.depth = depth_format && variant == 2;
+        p.luminance = format <= 1 && variant != 2; p.depth = depth_format && variant == 2;
         p.x = 8; p.y = 4; p.width = 24 + 8 * variant; p.height = 12 + 4 * variant;
         const auto tile_bytes = format == 6 ? 64u : 32u, tile_width = format <= 1 || (format >= 7 && format <= 10) ? 8u : 4u;
         p.stride = ((p.destination_width() + tile_width - 1) / tile_width) * tile_bytes + 32 * variant;

@@ -27,7 +27,7 @@ std::size_t texture_copy_bytes(const TextureCopy& p) {
         (p.strip && (p.depth || p.filtered())) ||
         (p.half_scale && ((p.width & 1) || (p.height & 1))) ||
         (p.format > 1 && (p.format < 3 || p.format > 12)) || (p.depth && !depth_format(p.format)) ||
-        (p.format <= 1 && !p.depth && !p.luminance) ||
+        (p.format == 1 && !p.depth && !p.luminance) ||
         (p.luminance && (p.depth || p.format > 1)) || (p.stride & 31) ||
         p.stride < std::size_t((width+tile_width-1)/tile_width)*tile_bytes || p.stride > 1023*32)
         throw std::invalid_argument("invalid native texture-copy format="+std::to_string(p.format)+
@@ -146,7 +146,7 @@ void encode_texture_copy(const TextureCopy& p, ByteView rgba, std::uint8_t* dest
         auto* tile = destination+std::size_t(y/rows)*p.stride+std::size_t(x/tile_width)*tile_bytes;
         const auto pixel = (y%rows)*tile_width+(x%tile_width);
         if (p.format == 0) {
-            const unsigned v = intensity(c) >> 4;
+            const unsigned v = (p.luminance ? intensity(c) : c[0]) >> 4;
             auto& b = tile[pixel/2];
             b = pixel & 1 ? (b & 0xf0) | v : (b & 0x0f) | (v << 4);
         } else if (two_channel(p.format)) {
@@ -217,7 +217,7 @@ std::vector<std::uint8_t> decode_texture_copy(const TextureCopy& p, ByteView rgb
         const unsigned alpha = p.rgba6 ? c[3] : 255;
         std::array<unsigned, 4> d{};
         if (p.format == 0) {
-            const unsigned v = (intensity(c) >> 4) * 17;
+            const unsigned v = ((p.luminance ? intensity(c) : c[0]) >> 4) * 17;
             d = {{v, v, v, v}};
         } else if (two_channel(p.format)) {
             const unsigned i = c[p.format == 12 ? 1 : 0], a = p.format == 3 ? alpha : c[p.format == 11 ? 1 : 2];

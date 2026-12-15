@@ -244,7 +244,7 @@ A change preserves the 24 physical color bits while reinterpreting three 8-bit o
 
 `plan_texture_copy` turns the BP texture-copy registers into a `TextureCopy`. `TextureCopyBackend` writes canonical tiled texture bytes into a 32-byte-aligned span the port validated, or keeps the copy GPU-resident under the span's token.
 
-- Admitted: RGB8/RGBA6 EFB color or high-byte D24 depth, non-AA, progressive; unity size or 2x2 box reduction. Color outputs: RGB565, RGB5A3, RGBA8, A8, R8/G8/B8 and video-range I8 luminance. Other depth formats fail.
+- Admitted: RGB8/RGBA6 EFB color or high-byte D24 depth, non-AA, progressive; unity size or 2x2 box reduction. Color outputs: RGB565, RGB5A3, RGBA8, A8, R8/G8/B8, R4 and video-range I4/I8 luminance. Other depth formats fail.
 - The SDK selects the Z24 pixel format just for a depth copy, so a port decoding the GX stream may plan depth copies while PE control holds Z24; color copies under Z24 are refused.
 - The copy uses its configured rectangle and tile-row stride, independently of the raster scissor. Source rectangles and clear masks keep their original EFB dimensions; only destination storage uses reduced dimensions.
 - A rectangle reaching past the frame's right or bottom edge (or past the strip rows below it) is cut to them, as Dolphin does, and the destination keeps only the rows the cut rectangle covers. Pikmin 2's split-screen shadows (ShadowCylinder2 passes its bottom-right corner as the size) rely on it. What hardware reads past the EFB is unverified.
