@@ -158,6 +158,13 @@ program that writes its value to up to four outputs. Each pass costs on Mali-G31
 small. A copy that clears renders at once, after the copies queued before it, so the copy after it reads the
 cleared EFB. `GlesStats::merged_copies` counts copies that shared a pass.
 
+Same-size blit copies of different rectangles in the rows below the frame also share passes, with or without
+clears: one draw reads each rectangle from the strip and writes up to eight targets (the driver's draw-buffer
+limit, at least four), and the clears follow the last pass. A copy whose source a queued copy clears, or whose
+memory a queued copy fills, starts a new run. New Super Mario Bros. Wii renders 20 32x32 tiles there and copies
+them one after another each frame; on Mali-G31 r20 each blit from the strip waited about 0.8 ms.
+`starlet-replay --shaders` compares such a run's bytes with the same copies made one by one.
+
 ### Stamps
 
 Where nobody reports CPU writes (a recompiled game, or a CPU copy such as Resident Evil 4's `MemorySwap`),

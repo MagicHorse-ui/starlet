@@ -972,6 +972,7 @@ void main(){
         shared_direct.store(nullptr, std::memory_order_release);
         direct.reset();
         for (const auto& p : resident_programs) glDeleteProgram(p.name);
+        for (const auto& p : strip_programs) if (p.name) glDeleteProgram(p.name);
         if (copy_samplers[0]) glDeleteSamplers(2, copy_samplers);
         for (auto program : bloom.programs) if (program) glDeleteProgram(program);
         glDeleteFramebuffers(3, bloom.framebuffers);
@@ -1081,6 +1082,9 @@ void main(){
         if (const auto* name = reinterpret_cast<const char*>(glGetString(GL_RENDERER)))
             compute_readback = std::strstr(name, "Panfrost") != nullptr;
         glGetIntegerv(GL_MAX_VIEWPORT_DIMS, max_viewport.data());
+        GLint draw_buffers = 0, attachments = 0;
+        glGetIntegerv(GL_MAX_DRAW_BUFFERS, &draw_buffers); glGetIntegerv(GL_MAX_COLOR_ATTACHMENTS, &attachments);
+        draw_targets = unsigned(std::clamp(std::min(draw_buffers, attachments), GLint(merged_targets), GLint(strip_targets)));
         glGenFramebuffers(1, &framebuffer); glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
         glGenTextures(1, &color); glBindTexture(GL_TEXTURE_2D, color);
         glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, render_width, render_height);
@@ -1591,7 +1595,8 @@ void main(){
                (std::uint32_t(p.filtered()) << 13) | (std::uint32_t(p.split || p.strip) << 16);
     }
     // Resident copies queued while nothing else has reached the renderer: the EFB they read is
-    // the same. Copies whose pass differs only in its target render in one pass (flush_copies).
+    // the same. Copies whose pass differs only in its target render in one pass (flush_copies),
+    // and so do same-size copies of other strip rectangles (strip_run).
     struct PendingCopy {
         TextureCopy plan;
         GlesDirect::ResidentTarget target;
@@ -1599,11 +1604,29 @@ void main(){
     };
     std::vector<PendingCopy> pending_copies;
     static constexpr std::size_t merged_targets = 4;  // GLES 3 guarantees four colour attachments
+    static constexpr std::size_t strip_targets = 8, strip_run_limit = 4 * strip_targets;
+    unsigned draw_targets = merged_targets;  // Targets a strip pass fills, up to strip_targets.
     GLuint merge_framebuffer = 0;
+    struct StripProgram { GLuint name = 0; GLint origins = -1; };
+    std::array<StripProgram, strip_targets + 1> strip_programs{};  // By target count.
+    bool strip_tile(const TextureCopy& p) const { return p.strip && blit_copy(p) && !p.half_scale && divisor == 1; }
+    // Whether strip copy p reads what it would have read before the queued strip copies' clears,
+    // so that all of them can be copied first and cleared afterwards.
+    bool strip_run(const TextureCopy& p, std::uint64_t token, std::uint64_t bytes) const {
+        if (pending_copies.empty() || pending_copies.size() == strip_run_limit || !strip_tile(p)) return false;
+        const auto read = copy_reads(p).second;
+        return std::all_of(pending_copies.begin(), pending_copies.end(), [&](const PendingCopy& c) {
+            const auto& q = c.plan;
+            return strip_tile(q) && q.width == p.width && q.height == p.height && q.rgba6 == p.rgba6 && q.efb == p.efb &&
+                   !(q.clear && overlaps(q.clear->strip_rectangle, read)) &&
+                   !(token < c.token + c.bytes && c.token < token + bytes);
+        });
+    }
     // Whether copy p, about to be queued, renders in the same pass as the queued copies: the same
     // EFB rectangle, scale and format state, and the same blit, or the same program and uniforms.
     bool merges(const TextureCopy& p, std::uint64_t token, std::uint64_t bytes) const {
-        if (pending_copies.empty() || pending_copies.size() == merged_targets) return false;
+        if (strip_tile(p)) return strip_run(p, token, bytes);
+        if (pending_copies.empty() || pending_copies.size() >= merged_targets) return false;
         const auto& q = pending_copies.front().plan;
         if (q.x != p.x || q.y != p.y || q.width != p.width || q.height != p.height || q.half_scale != p.half_scale ||
             q.strip != p.strip || q.split != p.split || q.rgba6 != p.rgba6 || q.efb != p.efb || blit_copy(q) != blit_copy(p))
@@ -1620,7 +1643,7 @@ void main(){
     void attach_merged(const GlesDirect::ResidentTarget* targets, unsigned count) {
         if (!merge_framebuffer) glGenFramebuffers(1, &merge_framebuffer);
         glBindFramebuffer(GL_FRAMEBUFFER, merge_framebuffer);
-        GLenum buffers[merged_targets];
+        GLenum buffers[strip_targets];
         for (unsigned i = 0; i < count; ++i) {
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, targets[i].texture, 0);
             buffers[i] = GL_COLOR_ATTACHMENT0 + i;
@@ -1805,6 +1828,53 @@ void main(){
         if (count > 1) detach_merged(count);
         gl_check("resident EFB texture copy");
     }
+    // Fills the targets of 2 to draw_targets same-size strip copies in one draw, each from its own
+    // rectangle. On Mali-G31 r20 every blit from the strip costs about 0.8 ms, whatever its size.
+    void strip_pass(const PendingCopy* copies, unsigned count) {
+        auto& program = strip_programs[count];
+        if (!program.name) {
+            GlesDrawPipeline pipeline;
+            pipeline.vertex = "#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
+            std::string outputs, body;
+            for (unsigned i = 0; i < count; ++i) {
+                const auto n = std::to_string(i);
+                outputs += "layout(location=" + n + ") out vec4 color" + n + ";\n";
+                body += " color" + n + "=texelFetch(uStrip,uOrigins[" + n + "]+o,0);\n";
+            }
+            pipeline.fragment = "#version 310 es\nprecision highp float;\nprecision highp int;\nuniform highp sampler2D uStrip;\nuniform ivec2 uOrigins[" +
+                                std::to_string(count) + "];\n" + outputs + "void main(){\n ivec2 o=ivec2(gl_FragCoord.xy)*ivec2(1,-1);\n" + body + "}";
+            program.name = link_program(pipeline);
+            ++stats.shader_compiles;
+            glUseProgram(program.name);
+            glUniform1i(glGetUniformLocation(program.name, "uStrip"), 0);
+            program.origins = glGetUniformLocation(program.name, "uOrigins");
+        }
+        fullscreen_state();
+        glActiveTexture(GL_TEXTURE0);
+        glBindSampler(0, 0);
+        GlesDirect::ResidentTarget targets[strip_targets];
+        GLint origins[2 * strip_targets];
+        GLenum written[strip_targets];
+        for (unsigned i = 0; i < count; ++i) {
+            const auto& c = copies[i];
+            set_copy_swizzle(c.plan, c.target.texture);
+            targets[i] = c.target;
+            written[i] = GL_COLOR_ATTACHMENT0 + i;
+            origins[2 * i] = c.plan.x;
+            origins[2 * i + 1] = EfbLayout::rows - 1 - c.plan.y; // EFB rows run down, the strip's up.
+        }
+        attach_merged(targets, count);
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, GLsizei(count), written);
+        glViewport(0, 0, copies[0].plan.width, copies[0].plan.height);
+        glBindVertexArray(vao);
+        glUseProgram(program.name);
+        glUniform2iv(program.origins, GLsizei(count), origins);
+        glBindTexture(GL_TEXTURE_2D, strip_color);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        detach_merged(count);
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        gl_check("strip texture copies");
+    }
     // A blit copy's target swizzle (bound to unit 0).
     void set_copy_swizzle(const TextureCopy& p, GLuint texture) {
         const GLint alpha = p.rgba6 ? GL_ALPHA : GL_ONE;
@@ -1831,25 +1901,41 @@ void main(){
         fragment.insert(declared + output.size(), declarations);
         return fragment;
     }
-    // GL thread: renders the queued copies, one pass for all, then the last one's clear.
+    // GL thread: renders the queued copies, then their clears. Only a strip run has more than one clear.
     void render_copies(const std::vector<PendingCopy>& copies) {
         const auto& p = copies.front().plan, &last = copies.back().plan;
+        const bool strip = copies.size() > 1 && strip_tile(p);
         // Clears waiting outside the rows this pass reads keep waiting, so a run of clearing copies
         // reads the EFB without a write between its blits; a format change redraws all of it.
-        const auto [frame_read, strip_read] = copy_reads(p);
         const auto touches = [](const std::vector<EfbClear>& clears, const RasterRect& read, bool strip) {
             return std::any_of(clears.begin(), clears.end(), [&](const EfbClear& c) { return overlaps(strip ? c.strip_rectangle : c.rectangle, read); });
         };
-        if ((!p.depth && p.rgba6 != rgba6) || touches(waiting_clears[offscreen_attached], frame_read, false)) settle_clear();
-        if (touches(strip_clears, strip_read, true)) settle_strip();
+        if (!p.depth && p.rgba6 != rgba6) settle_clear();
+        for (const auto& c : copies) {
+            const auto [frame_read, strip_read] = copy_reads(c.plan);
+            if (touches(waiting_clears[offscreen_attached], frame_read, false)) settle_clear();
+            if (touches(strip_clears, strip_read, true)) settle_strip();
+        }
         if (!p.depth) reinterpret_format(p.rgba6);
+        stats.texture_copies += copies.size();
+        if (strip) {
+            for (std::size_t from = 0; from < copies.size();) {
+                // At least two remain for the last pass.
+                std::size_t count = std::min<std::size_t>(copies.size() - from, draw_targets);
+                if (copies.size() - from - count == 1) --count;
+                strip_pass(&copies[from], unsigned(count));
+                stats.merged_copies += count - 1;
+                from += count;
+            }
+            for (const auto& c : copies) if (c.plan.clear) clear_efb_gl(*c.plan.clear);
+            return;
+        }
         if (last.clear) invalidate_cleared(last);
         TextureCopy plans[merged_targets];
         GlesDirect::ResidentTarget targets[merged_targets];
         for (std::size_t i = 0; i < copies.size(); ++i) plans[i] = copies[i].plan, targets[i] = copies[i].target;
         resident_pass(plans, targets, unsigned(copies.size()));
         if (last.clear) clear_efb_gl(*last.clear);
-        stats.texture_copies += copies.size();
         stats.merged_copies += copies.size() - 1;
     }
     // Owner thread: hands the queued copies to the GL thread.
@@ -2652,8 +2738,8 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
                 if (g.unpacked.size() == 8) g.read_back_unpacked();
             }
         }
-        // The clear changes what a later copy would read.
-        if (p.clear) g.flush_copies();
+        // The clear changes what a later copy would read; strip_run keeps such copies apart.
+        if (p.clear && !g.strip_tile(p)) g.flush_copies();
     } catch (...) { g.failed = true; throw; }
 }
 void GlesRenderer::write_back(std::uint32_t token, std::size_t bytes, bool on) {

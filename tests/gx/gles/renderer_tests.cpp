@@ -77,6 +77,8 @@ extern std::map<GLuint, std::array<GLint, 4>> swizzles;
 extern GLuint copy_source, copy_texture, array_framebuffer, draw_texture;
 extern std::vector<std::pair<GLuint, std::array<GLint, 4>>> array_draws;
 extern std::array<GLint, 4> copy_rect;
+extern GLint draw_buffer_limit;
+extern std::vector<std::array<GLint, 2>> last_ivec2s;
 } // namespace fake
 using namespace starlet::gx;
 using namespace starlet::gx::test;
@@ -1370,9 +1372,91 @@ void format_after_depth_copy() {
         check(renderer.stats().format_conversions == cleared + exact, "the RGBA6 copy reinterprets nothing it was drawn in");
     }
 }
-// A copy whose clear rewrites the whole EFB depth leaves the depth the copy does not read
-// dead before the pass ends: it is invalidated. Partial clears, clears that keep depth and
-// depth copies (which read it) keep it.
+// Same-size copies of the rows below the frame fill up to eight targets per draw, their clears
+// after them. One whose source a queued copy clears, or whose memory one fills, waits for the next pass.
+void strip_copy_runs() {
+    alignas(32) static std::array<std::uint8_t, 64 * 1024> bytes{};
+    const auto tile = [](int x, bool cleared) {
+        TextureCopy p; p.x = x; p.y = 456; p.width = 32; p.height = 32; p.format = 6; p.stride = 512; p.strip = true; p.rgba6 = true;
+        if (cleared) {
+            EfbClear c; c.strip_rectangle = {x, 40, 32, 32}; c.color_write = c.alpha_write = c.rgba6 = true;
+            p.clear = c;
+        }
+        return p;
+    };
+    const auto copy = [](GlesRenderer& r, const TextureCopy& p, int slot) {
+        const auto offset = std::size_t(slot) * 4096;
+        r.copy_texture_resident(p, bytes.data() + offset, 4096, 0x8000 + std::uint32_t(offset));
+    };
+    GlesLimits limits; limits.direct.shading = DirectShading::fast;
+    const auto start = [](GlesRenderer& r, Fixture& f) { r.draw_direct(f.decoder.state(), f.command(), f.memory); r.wait_until_idle(); };
+    {
+        GlesRenderer renderer(limits); Fixture f; start(renderer, f);
+        const auto blits = fake::blits, draws = fake::draws, clears = fake::clears;
+        for (int i = 0; i < 10; ++i) copy(renderer, tile(i * 32, true), i);
+        check(fake::draws == draws, "clearing strip copies wait for the next renderer call");
+        renderer.wait_until_idle();
+        check(fake::blits == blits && fake::draws == draws + 2 && fake::array_targets.size() == 2 &&
+              renderer.stats().merged_copies == 8 && renderer.stats().texture_copies == 10, "ten strip copies are two draws");
+        check(fake::last_ivec2s == std::vector<std::array<GLint, 2>>{{256, 71}, {288, 71}}, "each target reads its own rectangle, top row first");
+        check(fake::clears == clears, "the clears wait for the strip's next use");
+        renderer.peek_color(5, 500);
+        check(fake::clears == clears + 10, "and all run then");
+    }
+    {
+        GlesRenderer renderer(limits); Fixture f; start(renderer, f);
+        const auto draws = fake::draws;
+        for (int i = 0; i < 9; ++i) copy(renderer, tile(i * 32, true), i);
+        renderer.wait_until_idle();
+        check(fake::draws == draws + 2 && fake::array_targets.size() == 2, "nine copies are passes of seven and two");
+    }
+    {
+        GlesRenderer renderer(limits); Fixture f; start(renderer, f);
+        auto blits = fake::blits, draws = fake::draws;
+        copy(renderer, tile(0, true), 0);
+        copy(renderer, tile(16, true), 1);
+        renderer.wait_until_idle();
+        check(fake::blits == blits + 2 && fake::draws == draws, "a copy over a queued copy's clear renders after it");
+        blits = fake::blits;
+        copy(renderer, tile(0, true), 0);
+        copy(renderer, tile(64, false), 1);
+        copy(renderer, tile(0, false), 2);
+        renderer.wait_until_idle();
+        check(fake::blits == blits + 1 && fake::draws == draws + 1, "a second copy of a cleared tile renders after its clear");
+        draws = fake::draws;
+        blits = fake::blits;
+        copy(renderer, tile(0, false), 0);
+        copy(renderer, tile(16, false), 1);
+        renderer.wait_until_idle();
+        check(fake::blits == blits && fake::draws == draws + 1, "overlapping copies without clears share a pass");
+        draws = fake::draws;
+        copy(renderer, tile(0, true), 0);
+        copy(renderer, tile(64, true), 0);
+        renderer.wait_until_idle();
+        check(fake::blits == blits + 2 && fake::draws == draws, "a copy into a queued copy's memory renders after it");
+        blits = fake::blits;
+        auto narrow = tile(64, true); narrow.width = 16; narrow.clear->strip_rectangle.width = 16;
+        copy(renderer, tile(0, true), 0);
+        copy(renderer, narrow, 1);
+        renderer.wait_until_idle();
+        check(fake::blits == blits + 2 && fake::draws == draws, "copies of another size take a pass of their own");
+        blits = fake::blits;
+        auto frame = tile(64, false); frame.y = 0; frame.strip = false;
+        copy(renderer, tile(0, true), 0);
+        copy(renderer, frame, 1);
+        renderer.wait_until_idle();
+        check(fake::blits == blits + 2 && fake::draws == draws, "a copy of the frame's rows does not join them");
+    }
+    {
+        fake::draw_buffer_limit = 4;
+        GlesRenderer renderer(limits); Fixture f; start(renderer, f);
+        const auto draws = fake::draws;
+        for (int i = 0; i < 8; ++i) copy(renderer, tile(i * 32, true), i);
+        renderer.wait_until_idle();
+        check(fake::draws == draws + 2 && fake::array_targets.size() == 4, "a driver with four draw buffers gets four targets per draw");
+        fake::draw_buffer_limit = 8;
+    }
+}
 // Resident copies with nothing between them render in one pass when only their targets differ:
 // one blit into every target's draw buffer, or one copy program writing each target.
 void merged_copies() {
@@ -1482,6 +1566,9 @@ void merged_copies() {
         check(fake::draws == draws + 3 && fake::array_targets.size() == 1, "program copies of other formats render apart");
     }
 }
+// A copy whose clear rewrites the whole EFB depth leaves the depth the copy does not read
+// dead before the pass ends: it is invalidated. Partial clears, clears that keep depth and
+// depth copies (which read it) keep it.
 void copy_clear_invalidation() {
     GlesRenderer renderer; Fixture f;
     renderer.draw_direct(f.decoder.state(), f.command(), f.memory); renderer.wait_until_idle();
@@ -3125,6 +3212,7 @@ int main() {
     format_after_depth_copy();
     copy_clear_invalidation();
     merged_copies();
+    strip_copy_runs();
         direct_batched_draws();
         direct_batched_normals();
         direct_batch_merging();

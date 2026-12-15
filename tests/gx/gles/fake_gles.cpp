@@ -43,6 +43,9 @@ bool map_pattern = false;
 // buffer of read_pattern_row texels per row read from (0, 0).
 int read_pattern_row = 0;
 unsigned blits = 0;
+GLint draw_buffer_limit = 8;
+// The last glUniform2iv.
+std::vector<std::array<GLint, 2>> last_ivec2s;
 GLuint next = 0, active = 0, bound[16]{}, samplers[16]{}, pack_buffer = 0, unpack_buffer = 0;
 std::map<GLuint, unsigned char> first;
 std::map<GLenum, GLint> pixel;
@@ -395,6 +398,10 @@ void glGetIntegerv(GLenum pname, GLint *data) {
     case GL_MINOR_VERSION:
         *data = 1;
         break;
+    case GL_MAX_DRAW_BUFFERS:
+    case GL_MAX_COLOR_ATTACHMENTS:
+        *data = fake::draw_buffer_limit;
+        break;
     case GL_MAX_VERTEX_ATTRIBS:
         *data = 16;
         break;
@@ -516,6 +523,10 @@ void glUniform3fv(GLint location, GLsizei count, const GLfloat* v) { for (GLsize
 void glUniform4fv(GLint location, GLsizei count, const GLfloat* v) { for (GLsizei i = 0; i < count; ++i) uniform(location + i,{v[i*4],v[i*4+1],v[i*4+2],v[i*4+3]}); }
 void glUniform3i(GLint location, GLint v0, GLint v1, GLint v2) { uniform(location,{double(v0),double(v1),double(v2),0}); }
 void glUniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2) { uniform(location,{v0,v1,v2,0}); }
+void glUniform2iv(GLint, GLsizei count, const GLint* v) {
+    fake::last_ivec2s.clear();
+    for (GLsizei i = 0; i < count; ++i) fake::last_ivec2s.push_back({v[2 * i], v[2 * i + 1]});
+}
 void glUniform2i(GLint location, GLint v0, GLint v1) { uniform(location,{double(v0),double(v1),0,0}); }
 void glUniform4i(GLint location, GLint v0, GLint v1, GLint v2, GLint v3) { fake::last_ivec4={v0,v1,v2,v3}; uniform(location,{double(v0),double(v1),double(v2),double(v3)}); }
 void glDispatchCompute(GLuint x, GLuint y, GLuint) {

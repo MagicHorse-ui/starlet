@@ -52,6 +52,7 @@ public:
             divisor_ = divisor;
             fresh();
             copies();
+            strip_copies();
             efb_programs();
             renderer_.reset();
         }
@@ -136,6 +137,70 @@ private:
                                     });
                                     if (ok) defines_.insert(std::make_tuple(format, half, rgba6, luminance, depth, filter, int(p.split)));
                                 }
+    }
+    // Runs of same-size strip copies with clears write the same bytes, and leave the same strip,
+    // as the same copies with a renderer call after each, which renders them one by one.
+    void strip_copies() {
+        constexpr int tiles = 20, size = 32;
+        constexpr std::size_t slot = 4096, strip_bytes = 18 * 160 * 64;
+        const std::string name = "strip copies";
+        std::vector<std::uint8_t> results[2];
+        std::uint64_t merged[2] = {};
+        for (int separate = 0; separate < 2; ++separate) {
+            const bool ok = step(name, [&] {
+                std::uint32_t seed = 1;
+                EfbClear fill;
+                fill.efb = efb_;
+                fill.color_write = fill.alpha_write = fill.rgba6 = true;
+                for (int y = 0; y < efb_.strip_height(); ++y)
+                    for (int x = 0; x < EfbLayout::width; ++x) {
+                        fill.strip_rectangle = {x, y, 1, 1};
+                        std::array<std::uint8_t, 4> texel;
+                        for (auto& channel : texel) channel = std::uint8_t((seed = seed * 1664525u + 1013904223u) >> 24);
+                        fill.tile.fill(texel);
+                        renderer_->clear_efb(fill);
+                    }
+                renderer_->wait_until_idle();
+                const auto before = renderer_->stats().merged_copies;
+                std::memset(memory_.get(), 0, slot * tiles + strip_bytes);
+                const unsigned formats[] = {6, 4, 6, 7, 8, 6, 9, 10};
+                for (int i = 0; i < tiles; ++i) {
+                    TextureCopy p;
+                    p.efb = efb_;
+                    p.x = i * size;
+                    p.y = efb_.height + i % 3 * 8;
+                    p.width = p.height = size;
+                    p.format = formats[i % 8];
+                    p.stride = 512;
+                    p.rgba6 = p.strip = true;
+                    if (i % 7 != 3) {
+                        p.clear = fill;
+                        p.clear->strip_rectangle = {p.x, EfbLayout::rows - p.y - size, size, size};
+                        p.clear->tile.fill({std::uint8_t(i), 20, 30, 40});
+                    }
+                    renderer_->copy_texture_resident(p, memory_.get() + i * slot, slot, token_ + std::uint32_t(i * slot));
+                    if (separate) renderer_->wait_until_idle();
+                }
+                renderer_->wait_until_idle();
+                merged[separate] = renderer_->stats().merged_copies - before;
+                TextureCopy strip;
+                strip.efb = efb_;
+                strip.y = efb_.height;
+                strip.width = EfbLayout::width;
+                strip.height = efb_.strip_height();
+                strip.format = 6;
+                strip.stride = 160 * 64;
+                strip.rgba6 = strip.strip = true;
+                renderer_->copy_texture_resident(strip, memory_.get() + slot * tiles, strip_bytes, token_ + std::uint32_t(slot * tiles));
+                renderer_->before_dma_read(memory_.get(), slot * tiles + strip_bytes);
+                results[separate].assign(memory_.get(), memory_.get() + slot * tiles + strip_bytes);
+            });
+            if (!ok) { failures_.push_back(std::string(shading_name()) + " " + name + ": not rendered"); return; }
+        }
+        if (results[0] != results[1]) failures_.push_back(std::string(shading_name()) + " " + name + ": a run differs from separate copies");
+        const bool runs = shading_ == DirectShading::fast && divisor_ == 1;
+        if (merged[1] || (merged[0] != 0) != runs) failures_.push_back(std::string(shading_name()) + " " + name + ": unexpected merging");
+        std::printf("shaders: %s strip copies: %llu of %d merged, %zu bytes compared\n", shading_name(), (unsigned long long)merged[0], tiles, results[0].size());
     }
     // A whole-EFB clear in the given pixel format: a format change reinterprets the EFB.
     void clear(bool rgba6, bool constant) {
