@@ -395,9 +395,89 @@ struct GlesRenderer::Impl {
     }
     // GL thread. Constant clears of the strip wait for its next use, whose pass they start.
     std::vector<EfbClear> strip_clears;
+    // GL thread. Games draw a tile into a strip rectangle, copy it and reuse the rectangle for the
+    // next one: two small passes each. Tiles that cover their rectangle are drawn side by side into
+    // a target of their own instead, in one pass, and their copies share passes too (tile_copies).
+    // The strip gets a tile's pixels at its next use, unless a clear or tile replaces them first.
+    struct Tile { RasterRect rectangle; int x; bool depth; };
+    std::vector<Tile> tiles; // Those the strip still needs, oldest first; newer than strip_clears.
+    GLuint tile_framebuffer = 0, tile_color = 0, tile_depth = 0, tile_program = 0;
+    GLint tile_shift = -1;
+    int tile_column = 0;
+    static bool contains(const RasterRect& a, const RasterRect& b) {
+        return b.x >= a.x && b.y >= a.y && b.x + b.width <= a.x + a.width && b.y + b.height <= a.y + a.height;
+    }
+    GlesDirect::TilePlace place_tile(const GlesDirect::StripTile& t) {
+        if (!tile_framebuffer) {
+            glGenFramebuffers(1, &tile_framebuffer); glBindFramebuffer(GL_FRAMEBUFFER, tile_framebuffer);
+            glActiveTexture(GL_TEXTURE0);
+            glGenTextures(1, &tile_color); glBindTexture(GL_TEXTURE_2D, tile_color);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, efb_width, efb_strip_height);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tile_color, 0);
+            glGenTextures(1, &tile_depth); glBindTexture(GL_TEXTURE_2D, tile_depth);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT24, efb_width, efb_strip_height);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, tile_depth, 0);
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                throw std::runtime_error("EFB strip tile allocation failed");
+        }
+        tiles.erase(std::remove_if(tiles.begin(), tiles.end(), [&](const Tile& old) {
+            return contains(t.rectangle, old.rectangle) && (t.depth || !old.depth);
+        }), tiles.end());
+        if (tile_column + 1 + t.rectangle.width > efb_width) { render_tile_copies(); settle_strip(); }
+        if (tiles.empty() && tile_copies.empty()) {
+            tile_column = 0;
+            glBindFramebuffer(GL_FRAMEBUFFER, tile_framebuffer);
+            const GLenum attachments[] = {GL_COLOR_ATTACHMENT0, GL_DEPTH_ATTACHMENT};
+            glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, attachments);
+        }
+        // The same parity as in the strip keeps the shaders' 2x2 quads.
+        const int column = tile_column + (t.rectangle.x & 1);
+        tiles.push_back({t.rectangle, column, t.depth});
+        tile_column = (column + t.rectangle.width + 1) & ~1;
+        return {tile_framebuffer, column};
+    }
+    void settle_tiles() {
+        if (!tile_program) {
+            GlesDrawPipeline p;
+            p.vertex = "#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
+            p.fragment = "#version 310 es\nprecision highp float;\nprecision highp int;\nuniform highp sampler2D uTiles;\nuniform int uShift;\n"
+                         "layout(location=0) out vec4 color;\nvoid main(){color=texelFetch(uTiles,ivec2(gl_FragCoord.xy)+ivec2(uShift,0),0);}";
+            tile_program = link_program(p);
+            ++stats.shader_compiles;
+            glUseProgram(tile_program);
+            glUniform1i(glGetUniformLocation(tile_program, "uTiles"), 0);
+            tile_shift = glGetUniformLocation(tile_program, "uShift");
+        }
+        fullscreen_state();
+        glBindFramebuffer(GL_FRAMEBUFFER, strip_framebuffer);
+        glBindVertexArray(vao);
+        glUseProgram(tile_program);
+        glActiveTexture(GL_TEXTURE0); glBindSampler(0, 0); glBindTexture(GL_TEXTURE_2D, tile_color);
+        for (const auto& t : tiles) {
+            const auto& r = t.rectangle;
+            glViewport(r.x, r.y, r.width, r.height);
+            glUniform1i(tile_shift, t.x - r.x);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, tile_framebuffer);
+        for (const auto& t : tiles) if (t.depth) {
+            const auto& r = t.rectangle;
+            glBlitFramebuffer(t.x, r.y, t.x + r.width, r.y + r.height, r.x, r.y, r.x + r.width, r.y + r.height, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, strip_framebuffer);
+        glEnable(GL_SCISSOR_TEST);
+        tiles.clear();
+        gl_check("EFB strip tiles");
+    }
     // Runs them, leaving the strip bound; true if there were any.
     bool settle_strip() {
-        if (strip_clears.empty()) return false;
+        if (strip_clears.empty() && tiles.empty()) return false;
+        settle_strip_clears();
+        if (!tiles.empty()) settle_tiles();
+        return true;
+    }
+    void settle_strip_clears() {
+        if (strip_clears.empty()) return;
         glBindFramebuffer(GL_FRAMEBUFFER, strip_framebuffer);
         glEnable(GL_SCISSOR_TEST); glDisable(GL_DITHER); glDisable(GL_RASTERIZER_DISCARD);
         for (const auto& c : strip_clears) {
@@ -410,7 +490,6 @@ struct GlesRenderer::Impl {
         }
         strip_clears.clear();
         gl_check("EFB strip clear");
-        return true;
     }
     std::vector<ResidentProgram> resident_programs;
     struct Xfb { const std::uint8_t* data; GLuint texture; int width, height; GLuint framebuffer = 0; };
@@ -856,7 +935,7 @@ void main(){
     // so they stay for the work after it.
     void execute(std::function<void()> op, bool wait, bool keeps_clears = false) {
         auto& q = submission;
-        if (!keeps_clears) op = [this, inner = std::move(op)] { settle_clear(); inner(); };
+        if (!keeps_clears) op = [this, inner = std::move(op)] { render_tile_copies(); settle_clear(); inner(); };
         if (!q.running || std::this_thread::get_id() == q.id) { op(); return; }
         std::unique_lock<std::mutex> lock(q.mutex);
         if (q.failure) std::rethrow_exception(q.failure);
@@ -1017,6 +1096,10 @@ void main(){
         if (framebuffer) glDeleteFramebuffers(1, &framebuffer);
         if (color_framebuffer) glDeleteFramebuffers(1, &color_framebuffer);
         if (strip_framebuffer) glDeleteFramebuffers(1, &strip_framebuffer);
+        if (tile_framebuffer) glDeleteFramebuffers(1, &tile_framebuffer);
+        if (tile_color) glDeleteTextures(1, &tile_color);
+        if (tile_depth) glDeleteTextures(1, &tile_depth);
+        if (tile_program) glDeleteProgram(tile_program);
         if (strip_color) glDeleteTextures(1, &strip_color);
         if (strip_depth) glDeleteTextures(1, &strip_depth);
     }
@@ -1034,7 +1117,9 @@ void main(){
             g.reinterpret_format(rgba6); return true;
         }, [&g](const GlesResidentCopy& copy) { sync_stats::Context ctx(sync_stats::context("materialize")); g.flush_copies(); g.execute([&g, &copy] { g.materialize(copy); }, true); },
         [&g](std::function<void()> op, bool wait) { g.execute(std::move(op), wait, true); }, strip_framebuffer, divisor,
-        [&g] { return g.settle_strip(); }, [&g] { g.settle_clear(); }});
+        [&g] { return g.settle_strip(); },
+        [&g](bool strip) { g.render_tile_copies(); g.settle_clear(); if (strip && !g.tiles.empty()) g.settle_strip(); },
+        [&g](const GlesDirect::StripTile& tile) { return g.place_tile(tile); }, [&g](unsigned texture) { g.settle_copy(texture); }});
         shared_direct.store(direct.get(), std::memory_order_release);
     }
     void flush_direct() {
@@ -1605,8 +1690,9 @@ void main(){
     static constexpr std::size_t strip_targets = 8, strip_run_limit = 4 * strip_targets;
     unsigned draw_targets = merged_targets;  // Targets a strip pass fills, up to strip_targets.
     GLuint merge_framebuffer = 0;
-    struct StripProgram { GLuint name = 0; GLint origins = -1; };
-    std::array<StripProgram, strip_targets + 1> strip_programs{};  // By target count.
+    // By target count, and copy_mode for copies that convert (0: the texel as it is).
+    struct StripProgram { std::uint32_t mode = 0; unsigned count = 0; GLuint name = 0; GLint origins = -1; };
+    std::vector<StripProgram> strip_programs;
     bool strip_tile(const TextureCopy& p) const { return p.strip && blit_copy(p) && !p.half_scale && divisor == 1; }
     // Whether strip copy p reads what it would have read before the queued strip copies' clears,
     // so that all of them can be copied first and cleared afterwards.
@@ -1660,6 +1746,21 @@ void main(){
         const auto r = divide_rect(rectangle, divisor);
         glBlitFramebuffer(r.x, r.y, r.x + r.width, r.y + r.height, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, filter);
     }
+    // A copied texel after its copy format's encoding and decoding, for FORMAT, RGBA6 and LUMINANCE.
+    static constexpr const char* decode_copy = R"GLSL(int e4(int v){return v*17;}
+int e5(int v){return (v<<3)|(v>>2);}
+int e6(int v){return (v<<2)|(v>>4);}
+vec4 decode(ivec4 c){
+ int alpha=RGBA6!=0?c.a:255;const int f=FORMAT;ivec4 d;
+ if(f==0){int v=((LUMINANCE!=0?(257*c.r+504*c.g+98*c.b+16000)/1000:c.r)>>4)*17;d=ivec4(v);}
+ else if(f==3||f==11||f==12){int i=f==12?c.g:c.r;d=ivec4(i,i,i,f==3?alpha:(f==11?c.g:c.b));}
+ else if(f==1||f>=7){int v=f==7?alpha:(LUMINANCE!=0?(257*c.r+504*c.g+98*c.b+16000)/1000:(f==1?c.r:c[clamp(f-8,0,2)]));d=ivec4(v);}
+ else if(f==4)d=ivec4(e5(c.r>>3),e6(c.g>>2),e5(c.b>>3),255);
+ else if(f==5){if(alpha>=224)d=ivec4(e5(c.r>>3),e5(c.g>>3),e5(c.b>>3),255);else{int a=alpha>>5;d=ivec4(e4(c.r>>4),e4(c.g>>4),e4(c.b>>4),(a<<5)|(a<<2)|(a>>1));}}
+ else d=ivec4(c.rgb,alpha);
+ return vec4(d)/255.0;
+}
+)GLSL";
     // Renders copy plans[0] into the targets of count copies in one pass: a blit writes every
     // draw buffer (each target's swizzle follows its own copy's format), and a copy program
     // writes the same value to each of its outputs.
@@ -1751,10 +1852,7 @@ ivec4 pair(int x,int y){
  return weigh(a,b,c)+weigh(b,c,d);
 }
 #endif
-int e4(int v){return v*17;}
-int e5(int v){return (v<<3)|(v>>2);}
-int e6(int v){return (v<<2)|(v>>4);}
-void main(){
+)GLSL" + std::string(decode_copy) + R"GLSL(void main(){
  ivec2 o=ivec2(gl_FragCoord.xy);int x=uRect.x+o.x*(HALF+1);int y=uRect.y+o.y*(HALF+1);
 #if HALF && FILTER
  ivec4 c=(pair(x,y)+pair(x+1,y))/4;
@@ -1764,14 +1862,7 @@ void main(){
  c=(c+source(x+1,y)+source(x,y+1)+source(x+1,y+1))/4;
 #endif
 #endif
- int alpha=RGBA6!=0?c.a:255;const int f=FORMAT;ivec4 d;
- if(f==0){int v=((LUMINANCE!=0?(257*c.r+504*c.g+98*c.b+16000)/1000:c.r)>>4)*17;d=ivec4(v);}
- else if(f==3||f==11||f==12){int i=f==12?c.g:c.r;d=ivec4(i,i,i,f==3?alpha:(f==11?c.g:c.b));}
- else if(f==1||f>=7){int v=f==7?alpha:(LUMINANCE!=0?(257*c.r+504*c.g+98*c.b+16000)/1000:(f==1?c.r:c[clamp(f-8,0,2)]));d=ivec4(v);}
- else if(f==4)d=ivec4(e5(c.r>>3),e6(c.g>>2),e5(c.b>>3),255);
- else if(f==5){if(alpha>=224)d=ivec4(e5(c.r>>3),e5(c.g>>3),e5(c.b>>3),255);else{int a=alpha>>5;d=ivec4(e4(c.r>>4),e4(c.g>>4),e4(c.b>>4),(a<<5)|(a<<2)|(a>>1));}}
- else d=ivec4(c.rgb,alpha);
- color=vec4(d)/255.0;
+ color=decode(c);
 })GLSL";
             if (count > 1) pipeline.fragment = with_outputs(pipeline.fragment, count);
             ResidentProgram created;
@@ -1793,11 +1884,7 @@ void main(){
         glBindVertexArray(vao);
         glUseProgram(found->name);
         glActiveTexture(GL_TEXTURE0);
-        for (unsigned i = 0; i < count; ++i) { // Targets are reused across formats.
-            glBindTexture(GL_TEXTURE_2D, targets[i].texture);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_GREEN);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_BLUE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
-        }
+        for (unsigned i = 0; i < count; ++i) plain_swizzle(targets[i].texture);
         if (below) {
             glActiveTexture(GL_TEXTURE1);
             glBindSampler(1, 0);
@@ -1826,26 +1913,37 @@ void main(){
         if (count > 1) detach_merged(count);
         gl_check("resident EFB texture copy");
     }
-    // Fills the targets of 2 to draw_targets same-size strip copies in one draw, each from its own
-    // rectangle. On Mali-G31 r20 every blit from the strip costs about 0.8 ms, whatever its size.
-    void strip_pass(const PendingCopy* copies, unsigned count) {
-        auto& program = strip_programs[count];
-        if (!program.name) {
+    std::uint32_t strip_mode(const TextureCopy& p) const { return blit_copy(p) ? 0 : copy_mode(p); }
+    // Fills the targets of up to draw_targets copies of one size and strip_mode in one draw, each
+    // from its own rectangle of source, the strip's colour or tile_color.
+    // On Mali-G31 r20 every blit from the strip costs about 0.8 ms, whatever its size.
+    void strip_pass(const PendingCopy* copies, unsigned count, GLuint source) {
+        const auto mode = strip_mode(copies[0].plan);
+        auto found = std::find_if(strip_programs.begin(), strip_programs.end(), [&](const auto& s) { return s.mode == mode && s.count == count; });
+        if (found == strip_programs.end()) {
+            StripProgram program{mode, count};
+            const auto& p = copies[0].plan;
             GlesDrawPipeline pipeline;
             pipeline.vertex = "#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
             std::string outputs, body;
             for (unsigned i = 0; i < count; ++i) {
                 const auto n = std::to_string(i);
                 outputs += "layout(location=" + n + ") out vec4 color" + n + ";\n";
-                body += " color" + n + "=texelFetch(uStrip,uOrigins[" + n + "]+o,0);\n";
+                const auto texel = "texelFetch(uStrip,uOrigins[" + n + "]+o,0)";
+                body += " color" + n + "=" + (mode ? "decode(ivec4(floor(" + texel + "*255.0+0.5)))" : texel) + ";\n";
             }
             pipeline.fragment = "#version 310 es\nprecision highp float;\nprecision highp int;\nuniform highp sampler2D uStrip;\nuniform ivec2 uOrigins[" +
-                                std::to_string(count) + "];\n" + outputs + "void main(){\n ivec2 o=ivec2(gl_FragCoord.xy)*ivec2(1,-1);\n" + body + "}";
+                                std::to_string(count) + "];\n" + outputs;
+            if (mode) pipeline.fragment += "#define FORMAT " + std::to_string(int(p.format)) + "\n#define RGBA6 " + std::to_string(int(p.rgba6)) +
+                                           "\n#define LUMINANCE " + std::to_string(int(p.luminance)) + "\n" + decode_copy;
+            pipeline.fragment += "void main(){\n ivec2 o=ivec2(gl_FragCoord.xy)*ivec2(1,-1);\n" + body + "}";
             program.name = link_program(pipeline);
             ++stats.shader_compiles;
             glUseProgram(program.name);
             glUniform1i(glGetUniformLocation(program.name, "uStrip"), 0);
             program.origins = glGetUniformLocation(program.name, "uOrigins");
+            strip_programs.push_back(program);
+            found = std::prev(strip_programs.end());
         }
         fullscreen_state();
         glActiveTexture(GL_TEXTURE0);
@@ -1855,7 +1953,8 @@ void main(){
         GLenum written[strip_targets];
         for (unsigned i = 0; i < count; ++i) {
             const auto& c = copies[i];
-            set_copy_swizzle(c.plan, c.target.texture);
+            if (mode) plain_swizzle(c.target.texture);
+            else set_copy_swizzle(c.plan, c.target.texture);
             targets[i] = c.target;
             written[i] = GL_COLOR_ATTACHMENT0 + i;
             origins[2 * i] = c.plan.x;
@@ -1865,13 +1964,19 @@ void main(){
         glInvalidateFramebuffer(GL_FRAMEBUFFER, GLsizei(count), written);
         glViewport(0, 0, copies[0].plan.width, copies[0].plan.height);
         glBindVertexArray(vao);
-        glUseProgram(program.name);
-        glUniform2iv(program.origins, GLsizei(count), origins);
-        glBindTexture(GL_TEXTURE_2D, strip_color);
+        glUseProgram(found->name);
+        glUniform2iv(found->origins, GLsizei(count), origins);
+        glBindTexture(GL_TEXTURE_2D, source);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         detach_merged(count);
         glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
         gl_check("strip texture copies");
+    }
+    // The swizzle of a target that holds decoded texels; targets are reused across formats.
+    static void plain_swizzle(GLuint texture) {
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_GREEN);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_BLUE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
     }
     // A blit copy's target swizzle (bound to unit 0).
     void set_copy_swizzle(const TextureCopy& p, GLuint texture) {
@@ -1899,8 +2004,59 @@ void main(){
         fragment.insert(declared + output.size(), declarations);
         return fragment;
     }
+    // GL thread. Copies of tiles, waiting to share a pass; plan.x is the column in the tile target.
+    std::vector<PendingCopy> tile_copies;
+    void render_tile_copies() {
+        if (tile_copies.empty()) return;
+        const auto copies = std::move(tile_copies);
+        tile_copies.clear();
+        if (std::none_of(tiles.begin(), tiles.end(), [](const Tile& t) { return t.depth; })) {
+            const GLenum attachment = GL_DEPTH_ATTACHMENT;
+            glBindFramebuffer(GL_FRAMEBUFFER, tile_framebuffer);
+            glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &attachment);
+        }
+        for (std::size_t from = 0; from < copies.size();) {
+            const auto& p = copies[from].plan;
+            unsigned count = 1;
+            while (from + count < copies.size() && count < draw_targets) {
+                const auto& q = copies[from + count].plan;
+                if (q.width != p.width || q.height != p.height || strip_mode(q) != strip_mode(p) ||
+                    std::any_of(&copies[from], &copies[from + count], [&](const PendingCopy& c) { return c.target.texture == copies[from + count].target.texture; })) break;
+                ++count;
+            }
+            strip_pass(&copies[from], count, tile_color);
+            stats.merged_copies += count - 1;
+            from += count;
+        }
+    }
+    void settle_copy(GLuint texture) {
+        if (std::any_of(tile_copies.begin(), tile_copies.end(), [&](const PendingCopy& c) { return c.target.texture == texture; })) render_tile_copies();
+    }
+    // The tile that holds everything copy p reads.
+    const Tile* copied_tile(const TextureCopy& p) const {
+        if (!p.strip || p.depth || p.half_scale || p.filtered() || (fast_copy(p) && !blit_copy(p))) return nullptr;
+        const RasterRect read{p.x, EfbLayout::rows - p.y - p.height, p.width, p.height};
+        const auto tile = std::find_if(tiles.rbegin(), tiles.rend(), [&](const Tile& t) { return overlaps(t.rectangle, read); });
+        return tile != tiles.rend() && contains(tile->rectangle, read) ? &*tile : nullptr;
+    }
+    bool queue_tile_copies(const std::vector<PendingCopy>& copies) {
+        if (tiles.empty() || !std::all_of(copies.begin(), copies.end(), [&](const PendingCopy& c) { return copied_tile(c.plan); })) return false;
+        const bool format = copies.front().plan.rgba6;
+        if (format != rgba6) settle_clear();
+        reinterpret_format(format);
+        stats.texture_copies += copies.size();
+        for (auto c : copies) {
+            const auto& tile = *copied_tile(c.plan);
+            c.plan.x += tile.x - tile.rectangle.x;
+            tile_copies.push_back(std::move(c));
+        }
+        for (const auto& c : copies) if (c.plan.clear) clear_efb_gl(*c.plan.clear);
+        return true;
+    }
     // GL thread: renders the queued copies, then their clears. Only a strip run has more than one clear.
     void render_copies(const std::vector<PendingCopy>& copies) {
+        if (queue_tile_copies(copies)) return;
+        render_tile_copies();
         const auto& p = copies.front().plan, &last = copies.back().plan;
         const bool strip = copies.size() > 1 && strip_tile(p);
         // Clears waiting outside the rows this pass reads keep waiting, so a run of clearing copies
@@ -1912,7 +2068,8 @@ void main(){
         for (const auto& c : copies) {
             const auto [frame_read, strip_read] = copy_reads(c.plan);
             if (touches(waiting_clears[offscreen_attached], frame_read, false)) settle_clear();
-            if (touches(strip_clears, strip_read, true)) settle_strip();
+            if (touches(strip_clears, strip_read, true) ||
+                std::any_of(tiles.begin(), tiles.end(), [&, read = strip_read](const Tile& t) { return overlaps(t.rectangle, read); })) settle_strip();
         }
         if (!p.depth) reinterpret_format(p.rgba6);
         stats.texture_copies += copies.size();
@@ -1921,7 +2078,7 @@ void main(){
                 // At least two remain for the last pass.
                 std::size_t count = std::min<std::size_t>(copies.size() - from, draw_targets);
                 if (copies.size() - from - count == 1) --count;
-                strip_pass(&copies[from], unsigned(count));
+                strip_pass(&copies[from], unsigned(count), strip_color);
                 stats.merged_copies += count - 1;
                 from += count;
             }
@@ -2285,6 +2442,10 @@ void GlesRenderer::Impl::clear_efb_gl(const EfbClear& operation) {
         if (s.width && s.height) {
             // Bounds the queue when nothing uses the strip.
             if (strip_clears.size() == 64) settle_strip();
+            tiles.erase(std::remove_if(tiles.begin(), tiles.end(), [&](const Impl::Tile& t) {
+                return operation.color_write && operation.alpha_write && (operation.depth_write || !t.depth) && contains(s, t.rectangle);
+            }), tiles.end());
+            if (std::any_of(tiles.begin(), tiles.end(), [&](const Impl::Tile& t) { return overlaps(t.rectangle, s); })) settle_strip();
             strip_clears.push_back(operation);
         }
         if (r.width && r.height) {

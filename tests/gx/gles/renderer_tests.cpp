@@ -1639,6 +1639,95 @@ GlesLimits batching_limits() {
     GlesLimits limits; limits.direct.shading = DirectShading::fast; limits.direct.background_programs = false;
     return limits;
 }
+// Tiles drawn one after the other into one strip rectangle take places side by side in a target of
+// their own, and their copies share a pass. The strip gets what is left when something needs it.
+void strip_tiles() {
+    alignas(32) static std::array<std::uint8_t, 16 * 1024> bytes{};
+    const auto copy = [](GlesRenderer& r, int slot, bool cleared, unsigned format = 5, int width = 32, int height = 32) {
+        TextureCopy p; p.y = 456; p.width = width; p.height = height; p.format = format;
+        p.stride = width * (format == 8 ? 4 : 8); p.strip = p.rgba6 = true;
+        if (cleared) {
+            EfbClear c; c.strip_rectangle = {0, 72 - height, width, height}; c.color_write = c.alpha_write = c.depth_write = c.rgba6 = true;
+            p.clear = c;
+        }
+        r.copy_texture_resident(p, bytes.data() + slot * 2048, 2048, 0x8000 + std::uint32_t(slot) * 2048);
+    };
+    const auto corners = [](Fixture& f) {
+        const float at[4][2] = {{0, 0}, {640, 0}, {640, 456}, {0, 456}};
+        for (unsigned v = 0; v < 4; ++v) {
+            std::vector<std::uint8_t> word;
+            for (float value : at[v]) append_float(word, value);
+            std::copy(word.begin(), word.end(), f.vertices.begin() + v * 32);
+        }
+    };
+    const auto draw = [](GlesRenderer& r, Fixture& f) { r.draw_direct(f.decoder.state(), f.command(), f.memory); };
+    const auto start = [&](Fixture& f) { corners(f); f.strip_area(0, 0, 32, 32); f.bp(0x43, 1); f.bp(0x40, 0); f.bp(0x41, 0x18); };
+    const auto passes = [] { return fake::array_draws.size(); };
+    {
+        GlesRenderer renderer(batching_limits()); Fixture f; start(f);
+        f.full_opaque_quad(); f.bp(0x43, 1); f.bp(0x41, 0x18);
+        const auto blits = fake::blits;
+        auto before = passes();
+        for (int i = 0; i < 3; ++i) { draw(renderer, f); copy(renderer, i, i != 1); }
+        renderer.wait_until_idle();
+        check(passes() == before, "the copies of tiles wait for the next use of the EFB");
+        renderer.peek_color(5, 5);
+        auto s = renderer.stats();
+        check(s.direct.strip_tiles == 3 && s.texture_copies == 3 && s.merged_copies == 2, "three tiles of one rectangle and their copies");
+        check(passes() == before + 1 && fake::array_targets.size() == 3 && fake::blits == blits, "the copies are one draw");
+        check(fake::last_ivec2s == std::vector<std::array<GLint, 2>>{{0, 71}, {32, 71}, {64, 71}}, "each reads its tile's place");
+        const auto clears = fake::clears;
+        before = passes();
+        renderer.peek_color(5, 460);
+        check(fake::clears == clears + 2 && passes() == before, "clears after the copies leave no tile for the strip");
+        draw(renderer, f);
+        renderer.wait_until_idle();
+        check(passes() == before, "a tile waits for the strip's next use");
+        renderer.peek_color(5, 460);
+        check(passes() == before + 1, "which draws it there");
+        before = passes();
+        for (int i = 0; i < 2; ++i) { draw(renderer, f); copy(renderer, 0, true); }
+        renderer.peek_color(5, 5);
+        check(passes() == before + 1 && fake::array_targets.size() == 2, "two copies into the same memory keep a target each");
+        before = passes();
+        draw(renderer, f);
+        f.bp(0x41, 0x18 | 1); // Blended: needs what the strip holds.
+        f.strip_area(16, 0, 32, 32);
+        renderer.wait_until_idle();
+        draw(renderer, f);
+        renderer.wait_until_idle();
+        s = renderer.stats();
+        check(s.direct.strip_tiles == 7 && passes() == before + 1, "a draw that reads the strip finds the tiles there");
+    }
+    {
+        GlesRenderer renderer(batching_limits()); Fixture f; start(f);
+        const auto before = passes();
+        draw(renderer, f); copy(renderer, 0, false, 8, 8, 4);
+        renderer.wait_until_idle();
+        check(passes() == before && !renderer.stats().direct.resident_hits, "the first tile samples memory");
+        draw(renderer, f);
+        renderer.wait_until_idle();
+        const auto s = renderer.stats().direct;
+        check(s.resident_hits == 1 && s.strip_tiles == 2 && passes() == before + 1, "a waiting copy renders before a tile samples it");
+    }
+    {
+        GlesRenderer renderer(batching_limits()); Fixture f; start(f);
+        const auto tiles = [&] { draw(renderer, f); renderer.wait_until_idle(); return renderer.stats().direct.strip_tiles; };
+        check(tiles() == 1, "a quad over its scissor is a tile");
+        f.bp(0x41, 0x08); check(tiles() == 1, "one that keeps alpha is not");
+        f.bp(0x41, 0x18 | 1 | 4u << 8 | 5u << 5); check(tiles() == 1, "nor a blended one");
+        f.bp(0x41, 0x18); f.bp(0x40, 0x07); check(tiles() == 1, "nor one that tests depth");
+        f.bp(0x40, 0); draw(renderer, f); f.bp(0x40, 0x07);
+        check(tiles() == 1, "nor one with a later draw that tests a depth no draw replaced");
+        f.bp(0x40, 0); draw(renderer, f); f.bp(0x40, 0x1f);
+        check(tiles() == 1, "nor one that writes it");
+        f.bp(0x40, 0x1f); draw(renderer, f); f.bp(0x40, 0x07);
+        check(tiles() == 2, "replacing depth first is fine");
+        f.bp(0x40, 0); f.bp(0xf3, 7u << 16 | 4u << 19 | 0x10); check(tiles() == 2, "an alpha test may keep pixels");
+        f.bp(0xf3, 0x3f0000); f.f(0x1020, 1.5f / 640); check(tiles() == 2, "nor may the quad end inside the scissor");
+        f.f(0x1020, 2.0f / 640); f.xf(0x1026, 0); check(tiles() == 2, "nor have perspective");
+    }
+}
 void direct_uniform_deltas() {
     fake::track_uniforms = true;
     GlesRenderer renderer(batching_limits()); Fixture f;
@@ -3239,7 +3328,7 @@ int main() {
     format_after_depth_copy();
     copy_clear_invalidation();
     merged_copies();
-    strip_copy_runs();
+    strip_copy_runs(); strip_tiles();
         direct_batched_draws();
         direct_batched_normals();
         direct_batch_merging();

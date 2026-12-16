@@ -563,6 +563,7 @@ struct GlesDirect::Impl {
         UniformBytes uniforms;
         std::vector<std::uint32_t> indices;
         bool drop = false;
+        std::optional<StripTile> tile;
     };
     std::uint64_t rendered_flushes = 0;
     std::vector<std::function<void()>> pending, retiring;
@@ -1064,7 +1065,8 @@ struct GlesDirect::Impl {
         for (unsigned i = 0; i < 4; ++i) pools[i]->insert(pools[i]->end(), fresh[i], fresh[i] + need[i]);
         names.refilling = false;
     }
-    void retire_texture(GLuint name) { if (name) retiring.push_back([name] { glDeleteTextures(1, &name); }); }
+    void retire_texture(GLuint name) { if (name) retiring.push_back([this, name] { settle_copy(name); glDeleteTextures(1, &name); }); }
+    void settle_copy(GLuint texture) { if (target.settle_copy) target.settle_copy(texture); }
     void retire_framebuffer(GLuint name) { if (name) retiring.push_back([name] { glDeleteFramebuffers(1, &name); }); }
     // GL thread: a buffer's vertex arrays go with it.
     void delete_buffer(GLuint name) {
@@ -1843,9 +1845,10 @@ struct GlesDirect::Impl {
         for (const auto& k : crops) if (k.token == token && k.kind == CropKind::crop && k.width == width && k.height == height) return k.texture;
         const auto t = target_of(int(width), int(height));
         crops.push_back({token, width, height, t.texture, t.framebuffer});
-        pending.push_back([source = GLuint(c.framebuffer), from = GLuint(c.texture), texture = t.texture,
+        pending.push_back([this, source = GLuint(c.framebuffer), from = GLuint(c.texture), texture = t.texture,
                            framebuffer = t.framebuffer, width, height] {
             sync_stats::Task timed("seg: crop copy");
+            settle_copy(from);
             copy_swizzle(from, texture);
             blit_rows(source, framebuffer, width, 0, height);
         });
@@ -1874,9 +1877,10 @@ struct GlesDirect::Impl {
         crops.push_back({token, d.width, d.height, t.texture, t.framebuffer, hash, CropKind::extend});
         auto rows = std::make_shared<std::vector<std::uint8_t>>(decode_texture_copy_tail(c.plan, d, view));
         const unsigned first = unsigned(c.plan.destination_height()), width = d.width;
-        pending.push_back([source = GLuint(c.framebuffer), from = GLuint(c.texture), texture = t.texture,
+        pending.push_back([this, source = GLuint(c.framebuffer), from = GLuint(c.texture), texture = t.texture,
                            framebuffer = t.framebuffer, width, first, rows] {
             sync_stats::Task timed("seg: extend copy");
+            settle_copy(from);
             copy_swizzle(from, texture);
             // The tail from memory first: an upload into a texture the GPU has yet to write would wait for it.
             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
@@ -1921,6 +1925,7 @@ struct GlesDirect::Impl {
         pending.push_back([this, from = GLuint(c.texture), texture = t.texture, framebuffer = t.framebuffer, palette, entries,
                            colors, scale, width = GLsizei(d.width), height = GLsizei(d.height)] {
             sync_stats::Task timed("seg: palette lookup");
+            settle_copy(from);
             if (!palette_program) {
                 // Internal like the renderer's copy programs: not cached, listed or counted as a GX program.
                 GlesProgramCache uncached{""};
@@ -2006,6 +2011,7 @@ struct GlesDirect::Impl {
         }
         pending.push_back([this, parts, texture = t.texture, framebuffer = t.framebuffer, width = GLsizei(d.width), height = GLsizei(d.height)] {
             sync_stats::Task timed("seg: compose copies");
+            for (const auto& part : *parts) settle_copy(part.texture);
             if (!compose_program) {
                 GlesProgramCache uncached{""};
                 compose_program = gx::link_program(palette_vertex, compose_fragment, uncached);
@@ -2860,6 +2866,50 @@ struct GlesDirect::Impl {
         }
         return false;
     }
+    // True when a quad, given as eye positions, is a rectangle on the screen that covers every pixel
+    // of the draw's scissor in the strip, and replaces colour and alpha there.
+    static bool covers_scissor(const State& state, const std::uint8_t* eyes, std::uint32_t count, std::uint32_t index_count,
+                               std::size_t stride, const DrawStateView& s) {
+        const auto& r = s.raster;
+        if (count != 4 || index_count != 6 || !r.strip || r.split || r.cull || !r.color_write || !s.alpha_write || r.alpha_factors ||
+            (r.blend && (r.subtract || r.source_factor != 1 || r.destination_factor != 0)) || (r.depth_test && r.depth_compare != 7) ||
+            r.scissor.width <= 0 || r.scissor.height <= 0 || !state.xf(0x1026) || state.xf(0x1005))
+            return false;
+        float p[6];
+        for (unsigned i = 0; i < 6; ++i) { const auto word = state.xf(static_cast<std::uint16_t>(0x1020 + i)); std::memcpy(&p[i], &word, 4); }
+        float x[4], y[4];
+        for (unsigned v = 0; v < 4; ++v) {
+            float eye[3];
+            std::memcpy(eye, eyes + v * stride, sizeof eye);
+            const float z = eye[2] * p[4] + p[5]; // GX depth: -1 to 0.
+            if (!(z >= -1 && z <= 0)) return false;
+            x[v] = r.viewport.x + (eye[0] * p[0] + p[1] + 1) * 0.5f * r.viewport.width;
+            y[v] = r.viewport.y + (eye[1] * p[2] + p[3] + 1) * 0.5f * r.viewport.height;
+        }
+        if (!((x[0] == x[1] && y[1] == y[2] && x[2] == x[3] && y[3] == y[0]) || (y[0] == y[1] && x[1] == x[2] && y[2] == y[3] && x[3] == x[0])))
+            return false;
+        // Covering the centres of the outer pixels is enough; a quarter pixel absorbs rounding.
+        const auto covers = [](float a, float b, int first, int size) { return std::min(a, b) <= first + 0.25f && std::max(a, b) >= first + size - 0.25f; };
+        return covers(x[0], x[2], r.scissor.x, r.scissor.width) && covers(y[0], y[2], r.scissor.y, r.scissor.height);
+    }
+    // The strip tile the recorded draws make, if they do.
+    std::optional<StripTile> strip_tile() const {
+        if (!first_covers || records.empty() || records.size() > 8 || target.divisor != 1 || !target.strip_tile) return {};
+        const auto& first = raster_states[states[records[0].state].raster].raster;
+        if (first.scissor.width > EfbLayout::width / 2) return {};
+        const StripTile tile{first.scissor, first.depth_test && first.depth_write};
+        for (const auto& r : records) {
+            const auto& raster = raster_states[states[r.state].raster].raster;
+            const auto& s = raster.scissor;
+            // Range-adjusted fog reads the pixel's column.
+            if (!r.program->plan->fast || !raster.strip || raster.split || raster.fog.range || (raster.depth_test && raster.depth_compare != 7 && !tile.depth) ||
+                (raster.depth_test && raster.depth_write && !tile.depth) || s.x < first.scissor.x || s.y < first.scissor.y ||
+                s.x + s.width > first.scissor.x + first.scissor.width || s.y + s.height > first.scissor.y + first.scissor.height)
+                return {};
+        }
+        if (fast_alpha_test(records[0].program->plan->tev)) return {};
+        return tile;
+    }
     static bool line_point(const Draw& draw) { return draw.primitive == 0xa8 || draw.primitive == 0xb0 || draw.primitive == 0xb8; }
     // The setup unit's size and texture offsets for a line or point draw. An offset is
     // applied to the input coordinate through the inverse of an affine texgen.
@@ -3039,6 +3089,8 @@ struct GlesDirect::Impl {
             warm(*drawn);
             return true;
         }
+        if (records.empty())
+            first_covers = !expanded && covers_scissor(state, vertices.data() + at, added, added_indices, batched.stride, state_view(batch.state));
         run.vertices += added;
         stats.vertex_bytes += std::size_t{added} * batched.stride;
         ++stats.draws; ++stats.batched_draws;
@@ -3250,11 +3302,12 @@ struct GlesDirect::Impl {
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
         bind_format(run.format, run.base);
     }
-    void fixed_state(bool depth = true) {
+    // tile: the framebuffer of the strip tile being drawn, or 0.
+    void fixed_state(bool depth, GLuint tile) {
         gl.valid = false;
-        efb_framebuffer = depth || !target.color_framebuffer ? target.framebuffer : target.color_framebuffer;
+        efb_framebuffer = tile ? tile : depth || !target.color_framebuffer ? target.framebuffer : target.color_framebuffer;
         glBindFramebuffer(GL_FRAMEBUFFER, efb_framebuffer);
-        gl.strip = false;
+        gl.strip = tile != 0;
         glBindVertexArray(vao);
         glDisable(GL_DITHER); glDisable(GL_STENCIL_TEST); glDisable(GL_RASTERIZER_DISCARD);
         glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE); glDisable(GL_SAMPLE_COVERAGE);
@@ -3264,6 +3317,8 @@ struct GlesDirect::Impl {
     // GL raster state as last set within the current flush; Mali revalidates draw
     // state on every call, so only changed fields are sent.
     GLuint efb_framebuffer = 0;
+    bool first_covers = false; // Whether the segment's first draw covers its scissor (covers_scissor).
+    int tile_offset = 0; // From the strip's columns to those of the tile being drawn.
     struct GlRaster {
         bool valid = false, strip = false;
         RasterRect viewport, scissor;
@@ -3293,11 +3348,11 @@ struct GlesDirect::Impl {
         const auto& scissor = lower ? r.strip_scissor : r.scissor;
         if (fresh || !same(gl.viewport, viewport)) {
             const auto v = divide_rect(viewport, target.divisor);
-            glViewport(v.x, v.y, v.width, v.height); gl.viewport = viewport;
+            glViewport(v.x + tile_offset, v.y, v.width, v.height); gl.viewport = viewport;
         }
         if (fresh || !same(gl.scissor, scissor)) {
             const auto v = divide_rect(scissor, target.divisor);
-            glScissor(v.x, v.y, v.width, v.height); gl.scissor = scissor;
+            glScissor(v.x + tile_offset, v.y, v.width, v.height); gl.scissor = scissor;
         }
         if (fresh || gl.depth_range != r.depth_range) { glDepthRangef(r.depth_range[0], r.depth_range[1]); gl.depth_range = r.depth_range; }
         if (fresh || gl.depth_mask != r.depth_write) { glDepthMask(r.depth_write); gl.depth_mask = r.depth_write; }
@@ -3436,6 +3491,7 @@ struct GlesDirect::Impl {
         if (!segment_data) segment_data = std::make_shared<Segment>();
         auto& seg = *segment_data;
         seg.drop = drop;
+        seg.tile = drop ? std::optional<StripTile>{} : strip_tile();
         seg.before.swap(pending);
         seg.warm.swap(warming);
         seg.records.swap(records); seg.states.swap(states); seg.runs.swap(runs);
@@ -3458,7 +3514,6 @@ struct GlesDirect::Impl {
                 for (auto& r : seg.records) r.program->uniform_chain_valid = false;
                 stats.dropped_draws += seg.records.size();
             } else {
-                if (target.frame_clears) target.frame_clears();
                 draw_segment(seg);
             }
         }
@@ -3495,6 +3550,18 @@ struct GlesDirect::Impl {
     void draw_segment(const Segment& seg) {
         ++gl_segments;
         const auto& records = seg.records; const auto& states = seg.states; const auto& runs = seg.runs;
+        TilePlace tile;
+        if (seg.tile && std::all_of(records.begin(), records.end(), [&](const Record& r) { return r.program->name || ready(*r.program); })) {
+            for (const auto& r : records)
+                for (unsigned maps = r.program->plan->maps; maps; maps &= maps - 1) settle_copy(r.textures[__builtin_ctz(maps)]);
+            tile = target.strip_tile(*seg.tile);
+            tile_offset = tile.column - seg.tile->rectangle.x;
+            ++stats.strip_tiles;
+        } else if (target.before_draws)
+            target.before_draws(std::any_of(records.begin(), records.end(), [&](const Record& r) {
+                const auto& raster = seg.raster_states[states[r.state].raster].raster;
+                return raster.strip || raster.split;
+            }));
         std::optional<sync_stats::Task> phase(std::in_place, "seg: buffer data");
         if (!seg.dynamic_vertices.empty()) {
             glBindBuffer(GL_ARRAY_BUFFER, dynamic_vbo);
@@ -3513,7 +3580,7 @@ struct GlesDirect::Impl {
             const auto& raster = seg.raster_states[states[r.state].raster].raster;
             return raster.depth_test && (raster.depth_compare != 7 || raster.depth_write);
         });
-        fixed_state(depth);
+        fixed_state(depth, tile.framebuffer);
         const Program* program = nullptr;
         GLuint bound_vao = vao;
         std::uint32_t run = ~0u, state = ~0u;
@@ -3535,7 +3602,7 @@ struct GlesDirect::Impl {
             }
             const bool in_order = last_issued == &r - 1 || last_issued == &r;
             last_issued = &r;
-            if (!r.program->plan->fast && target.format(r.program->plan->rgba6)) { fixed_state(depth); fresh = true; }
+            if (!r.program->plan->fast && target.format(r.program->plan->rgba6)) { fixed_state(depth, 0); fresh = true; }
             if (fresh) {
                 program = nullptr; run = state = ~0u; bound_blocks = {no_block, no_block, no_block}; latches = {{~0u, ~0u, ~0u}};
                 bound_vao = vao;
@@ -3643,6 +3710,7 @@ struct GlesDirect::Impl {
         for (unsigned map = 0; map < 8; ++map) glBindSampler(map, 0);
         glBindVertexArray(0);
         if (gl.strip) { glBindFramebuffer(GL_FRAMEBUFFER, efb_framebuffer); gl.strip = false; }
+        tile_offset = 0;
         gl_check("direct GX segment");
         ++stats.segments;
     }
@@ -3652,6 +3720,7 @@ struct GlesDirect::Impl {
         for (auto& g : retired_geometries) delete_geometry(g);
         retired_geometries.clear();
         ++segment;
+        first_covers = false;
         evict_geometry();
         last_state.valid = last_uniform.valid = false;
         uniform_reach = 0;

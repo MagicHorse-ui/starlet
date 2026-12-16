@@ -165,6 +165,24 @@ memory a queued copy fills, starts a new run. New Super Mario Bros. Wii renders 
 them one after another each frame; on Mali-G31 r20 each blit from the strip waited about 0.8 ms.
 `starlet-replay --shaders` compares such a run's bytes with the same copies made one by one.
 
+### Strip tiles
+
+A game can also draw a tile into a strip rectangle, copy it and reuse the rectangle for the next one, which takes
+a small draw pass and a small copy pass per tile. With fast direct shading at full resolution, a segment of up to
+eight draws is such a tile (`GlesDirectStats::strip_tiles`) when:
+- every draw stays inside the first one's scissor, at most half the EFB's width;
+- the first draw is an orthographic quad that covers that scissor and replaces colour and alpha, without an alpha
+  test or a depth comparison, so nothing the strip held is read;
+- later draws compare or write depth only if the first one wrote it, and no draw has range-adjusted fog.
+
+Tiles are drawn side by side into a target of their own, in one pass. Their unfiltered full-size colour copies wait
+and share passes of up to eight targets, converting ones too except luminance to I8. A copy renders when a draw
+samples it, when its bytes are read or when other EFB work comes. The strip gets a tile's pixels at its next use,
+unless a clear or a newer tile replaces them first, which is the usual case.
+
+Mali-G31 r20p0 lets about 20 passes be in flight, so a frame with many tiny passes blocks the GL thread until the
+display takes the frame before it. Colours interpolated at another column can round differently by one step.
+
 ### Stamps
 
 Where nobody reports CPU writes (a recompiled game, or a CPU copy such as Resident Evil 4's `MemorySwap`),

@@ -178,6 +178,8 @@ struct GlesDirectStats {
     std::uint64_t zero_alpha_draws = 0;
     // Batched draws that computed fog per vertex (batched_vertex_fog).
     std::uint64_t vertex_fog_draws = 0;
+    // Segments drawn as strip tiles (see StripTile).
+    std::uint64_t strip_tiles = 0;
     // Texture resolutions (cache lookups, validation, decoding) the draws needed.
     std::uint64_t texture_lookups = 0;
     GlesProgramCacheStats program_cache;
@@ -198,6 +200,10 @@ bool link_unready_program(bool requested, std::chrono::milliseconds waited, unsi
 // on overlap with CPU writes reported through invalidate().
 class GlesDirect {
 public:
+    // A segment that draws only inside one strip rectangle and whose first draw covers it, so
+    // nothing the strip held there is read. depth: that draw also writes the depth.
+    struct StripTile { RasterRect rectangle; bool depth = false; };
+    struct TilePlace { unsigned framebuffer = 0; int column = 0; };
     struct Target {
         unsigned framebuffer = 0; // GLuint of the EFB.
         // The EFB color texture alone: segments that never read or write depth render
@@ -219,9 +225,13 @@ public:
         // bound, so they start its pass. True if it ran any; the strip is then bound and the
         // scissor, colour and depth masks changed.
         std::function<bool()> strip_clears;
-        // GL thread, before a segment's draws: runs the clears waiting for the EFB. Work through
-        // execute, which never needs them, leaves them waiting.
-        std::function<void()> frame_clears;
+        // GL thread, before a segment's draws: runs what waits for the EFB, and for the strip when
+        // the segment draws there. Work through execute, which never needs it, leaves it waiting.
+        std::function<void(bool strip)> before_draws;
+        // GL thread: the target that holds strip tiles, and the column where this one goes.
+        std::function<TilePlace(const StripTile&)> strip_tile;
+        // GL thread, before a use of a resident copy's texture: renders that copy if it still waits.
+        std::function<void(unsigned texture)> settle_copy;
     };
     GlesDirect(GlesDirectLimits, FramebufferFetch, Target);
     ~GlesDirect();
