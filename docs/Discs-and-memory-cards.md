@@ -177,7 +177,9 @@ The first block in a GCI's entry is whatever the card had; mounts and images ass
 
 Writes replace a file atomically: a temporary file, synced, renamed over the old one, then the
 folder synced (file systems that refuse to sync a directory, such as exFAT, keep the rename). A
-power cut leaves either file. A deleted file moves to `removed-<date>-<time>/`, a format moves
+power cut leaves either file. The sync can take seconds on an SD card, and a port may be killed
+meanwhile: the temporary file's name ends in the CRC-32 of its contents (`<name>.tmp-<8 hex digits>`),
+and the next start renames a complete one and deletes a partial one. A deleted file moves to `removed-<date>-<time>/`, a format moves
 every GCI to `formatted-<date>-<time>/`; moving them back restores them.
 
 ## Directory entry and card contents

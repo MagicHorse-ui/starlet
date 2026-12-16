@@ -300,6 +300,41 @@ void hardware() {
     check(folder->store_image(erased.data(), erased.size()) == no_card, "an erased image leaves the folder alone");
 }
 
+void interrupted() {
+    const std::string path = fresh("interrupted");
+    std::vector<std::string> lines;
+    const auto open_folder = [&] { return Folder(path, 0, Console{}, 4, [&](const std::string& line) { lines.push_back(line); }); };
+    const auto put = [&](const std::string& name, const std::vector<std::uint8_t>& bytes) {
+        std::ofstream(path + "/" + name, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    };
+    const auto suffix = [](const std::vector<std::uint8_t>& bytes) {
+        std::uint32_t crc = ~0u;
+        for (const std::uint8_t b : bytes) {
+            crc ^= b;
+            for (int i = 0; i < 8; ++i) crc = crc >> 1 ^ (crc & 1 ? 0xEDB88320u : 0u);
+        }
+        char text[16];
+        std::snprintf(text, sizeof text, ".tmp-%08x", unsigned(~crc));
+        return std::string(text);
+    };
+    const std::string name = "01-GLME-save.gci";
+    const auto holds = [&](const std::vector<std::uint8_t>& bytes) {
+        open_folder();
+        std::ifstream in(path + "/" + name, std::ios::binary);
+        return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in), {}) == bytes && listing(path).size() == 1;
+    };
+    open_folder();
+    const auto old_save = write_gci(sample("GLME", "01", "save", 1, 0x11)), new_save = write_gci(sample("GLME", "01", "save", 1, 0x22));
+    put(name, old_save);
+    put(name + suffix(new_save), new_save);
+    check(holds(new_save), "a write killed before its rename is finished at the next start");
+    auto partial = new_save;
+    partial.resize(partial.size() / 2);
+    put(name, old_save);
+    put(name + suffix(new_save), partial);
+    check(holds(old_save), "a partly written file is deleted and the old one kept");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -310,6 +345,7 @@ int main(int argc, char** argv) {
     images();
     sdk();
     hardware();
+    interrupted();
     if (failures) {
         std::fprintf(stderr, "%d failures\n", failures);
         return 1;

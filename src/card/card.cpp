@@ -66,11 +66,29 @@ bool read_file(const std::string& path, std::vector<std::uint8_t>& out, int& err
     return error == 0;
 }
 
+std::uint32_t crc32(const std::vector<std::uint8_t>& bytes) {
+    std::uint32_t crc = ~0u;
+    for (const std::uint8_t b : bytes) {
+        crc ^= b;
+        for (int i = 0; i < 8; ++i) crc = crc >> 1 ^ (crc & 1 ? 0xEDB88320u : 0u);
+    }
+    return ~crc;
+}
+
+constexpr const char* temporary_mark = ".tmp-";  // Followed by the CRC-32 of the contents, 8 hex digits.
+
+std::string temporary_suffix(const std::vector<std::uint8_t>& bytes) {
+    char text[16];
+    std::snprintf(text, sizeof text, "%s%08x", temporary_mark, unsigned(crc32(bytes)));
+    return text;
+}
+
 // The bytes go to a temporary file, which is synced and renamed over the old one;
 // syncing the folder makes the rename durable. A power cut leaves either file.
 // Some file systems (exFAT) refuse to sync a directory; the rename stands.
+// A process killed during the sync leaves the temporary file to finish_writes().
 int replace_file(const std::string& folder, const std::string& name, const std::vector<std::uint8_t>& bytes) {
-    const std::string path = folder + "/" + name, temporary = path + ".tmp";
+    const std::string path = folder + "/" + name, temporary = path + temporary_suffix(bytes);
     const int fd = open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return errno;
     int error = 0;
@@ -109,6 +127,35 @@ bool list_gci(const std::string& folder, std::vector<std::string>& names) {
     closedir(dir);
     std::sort(names.begin(), names.end());
     return true;
+}
+
+// Completes the replacements a killed process left behind; a partly written file is deleted.
+void finish_writes(const std::string& folder, const std::function<void(const std::string&)>& report) {
+    DIR* dir = opendir(folder.c_str());
+    if (!dir) return;
+    std::vector<std::string> names;
+    while (const dirent* item = readdir(dir)) {
+        const std::string name = item->d_name;
+        const std::size_t mark = name.rfind(temporary_mark);
+        if (mark != std::string::npos && mark > 0 && mark + std::strlen(temporary_mark) + 8 == name.size()) names.push_back(name);
+    }
+    closedir(dir);
+    for (const std::string& name : names) {
+        const std::string temporary = folder + "/" + name;
+        const std::size_t mark = name.rfind(temporary_mark);
+        std::vector<std::uint8_t> bytes;
+        int error = 0;
+        if (!read_file(temporary, bytes, error)) {
+            report("cannot read " + temporary + ": " + error_text(error));
+        } else if (temporary_suffix(bytes) != name.substr(mark)) {
+            report("deleting " + temporary + ": it was not completely written");
+            unlink(temporary.c_str());
+        } else if (std::rename(temporary.c_str(), (folder + "/" + name.substr(0, mark)).c_str()) != 0) {
+            report("cannot rename " + temporary + ": " + error_text(errno));
+        } else {
+            report("finished writing " + folder + "/" + name.substr(0, mark));
+        }
+    }
 }
 
 std::string stamp(const char* prefix) {
@@ -159,6 +206,7 @@ Folder::Folder(std::string path, int slot, Console console, int size_mbits, Log 
         report("no card: cannot read and write " + path_ + ": " + error_text(errno));
         return;
     }
+    finish_writes(path_, [this](const std::string& line) { report(line); });
     ok_ = true;
 }
 
