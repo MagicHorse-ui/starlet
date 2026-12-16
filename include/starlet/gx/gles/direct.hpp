@@ -232,12 +232,17 @@ public:
         std::function<TilePlace(const StripTile&)> strip_tile;
         // GL thread, before a use of a resident copy's texture: renders that copy if it still waits.
         std::function<void(unsigned texture)> settle_copy;
+        // Any thread: the sources of a program listed by link_internal, or none for unknown words.
+        std::function<std::optional<GlesInternalPrograms::Sources>(const std::vector<std::uint32_t>& words)> internal_sources;
     };
     GlesDirect(GlesDirectLimits, FramebufferFetch, Target);
     ~GlesDirect();
     GlesDirect(const GlesDirect&) = delete;
     GlesDirect& operator=(const GlesDirect&) = delete;
     void draw(const State&, const Draw&, MemoryReader&, TextureCmprModel);
+    // GL thread: links one of the renderer's own programs through the cache in program_cache/internal.
+    // words, unless empty, adds it to programs.list so that the next run builds it before its first use.
+    unsigned link_internal(const std::vector<std::uint32_t>& words, const std::string& vertex, const std::string& fragment);
     void flush();
     // As flush(), but the draws recorded since the last flush are not rendered. Their textures,
     // programs and geometry still reach the GL side, so later draws find the caches as recorded.

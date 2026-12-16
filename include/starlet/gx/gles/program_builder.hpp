@@ -7,8 +7,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -20,7 +22,7 @@ struct GlesProgramBuilderStats {
     bool running = false;
     bool planned = false; // The lists are read; to_build counts their programs missing from the cache.
     bool lists_done = false;
-    std::size_t listed = 0, to_build = 0, finished = 0, built = 0, rejected = 0, failed = 0, requested = 0;
+    std::size_t listed = 0, to_build = 0, finished = 0, built = 0, internal_built = 0, rejected = 0, failed = 0, requested = 0;
     // Renderer requests no worker has taken yet, and those queued or being built (queued <= pending).
     std::size_t queued = 0, pending = 0;
 };
@@ -34,6 +36,14 @@ struct GlesProgramBuilderPolicy {
     bool normal_priority = false;
     // The newest request first: what the game draws now before what it drew earlier.
     bool newest_first = false;
+};
+// A renderer's own programs, such as its texture copies: listed as internal_program_word and three
+// words only the renderer knows, and cached apart from the programs of draws.
+inline constexpr std::uint32_t internal_program_word = 0xc09b5e7fu;
+struct GlesInternalPrograms {
+    struct Sources { std::string vertex, fragment; };
+    GlesProgramCache* cache = nullptr;
+    std::function<std::optional<Sources>(const std::vector<std::uint32_t>& words)> sources; // Any thread.
 };
 // The request a worker takes next from the queue's front (oldest) or back (newest).
 template <typename Queue>
@@ -76,7 +86,7 @@ private:
 class GlesProgramBuilder {
 public:
     GlesProgramBuilder(GlesProgramCache&, std::vector<std::string> lists, FramebufferFetch, unsigned workers = 2,
-                       GlesProgramBuilderPolicy policy = {});
+                       GlesProgramBuilderPolicy policy = {}, GlesInternalPrograms internal = {});
     // Stops after the programs in progress.
     ~GlesProgramBuilder();
     GlesProgramBuilder(const GlesProgramBuilder&) = delete;
@@ -93,15 +103,16 @@ public:
 
 private:
     struct Context;
-    struct Entry { std::vector<std::uint32_t> words; bool batched = false, instanced = false; std::uint32_t options = 0; };
+    struct Entry { std::vector<std::uint32_t> words; bool batched = false, instanced = false, internal = false; std::uint32_t options = 0; };
     void work(unsigned index);
     void plan();
     bool serve_request();
-    void build(const std::string& vertex, const std::string& fragment, std::atomic<std::size_t>& count);
+    void build(GlesProgramCache&, const std::string& vertex, const std::string& fragment, std::atomic<std::size_t>& count);
     GlesProgramCache& cache_;
     std::vector<std::string> lists_;
     FramebufferFetch fetch_;
     GlesProgramBuilderPolicy policy_;
+    GlesInternalPrograms internal_;
     std::vector<std::unique_ptr<Context>> contexts_;
     mutable std::mutex mutex_;
     std::condition_variable wake_;
@@ -109,7 +120,7 @@ private:
     std::vector<Entry> todo_; // Written before planned_, then read only.
     std::atomic<std::size_t> next_{0}, finished_{0};
     std::atomic<bool> stop_{false}, planned_{false}, background_{false};
-    std::atomic<std::size_t> listed_{0}, built_{0}, rejected_{0}, failed_{0}, requested_{0};
+    std::atomic<std::size_t> listed_{0}, built_{0}, internal_built_{0}, rejected_{0}, failed_{0}, requested_{0};
     std::chrono::steady_clock::time_point start_;
     std::vector<std::thread> threads_;
 };

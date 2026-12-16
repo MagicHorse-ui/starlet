@@ -500,6 +500,14 @@ every consumed array span is unchanged.
 - With fast shading, the words of each linked program are appended to `programs.list` in that directory
   (`ProgramList`). `direct_program_state` rebuilds a State whose words match, so lists stay valid across
   shader-generator changes and devices.
+- The renderer's own programs (EFB copies, strip copies and tiles, clears, palettes) are cached in `internal/` below
+  it. Those whose source depends on the copy's format or filter are in `programs.list` too, as `c09b5e7f`, a kind and
+  its parameters, so the next run builds them before the game needs them. Compute programs are not cached.
+  Uncached, each copy format took the GL thread 35-154 ms at its first use in every run, several in a row: the worst
+  frame of NSMBW's title and demos (muos_35-sp, warm cache, 240 s) was 17 and 24 fields, and is 7 with the cache.
+- One GL-thread task over 100 ms prints `GL thread: N ms in one task` with its CPU time, page faults, programs
+  compiled and loaded, and the time in cache files and the driver; at most 40 lines per run. Low CPU time with a long
+  `files` time means that storage was busy.
 - `GlesProgramBuilder` compiles listed programs the cache lacks on two threads, each with its own surfaceless or
   pbuffer EGL context in the renderer's share group, while the application shows progress before starting the
   game: on Mali, compiles beside the running game stall its GL thread. After `build_programs_in_background()`, one

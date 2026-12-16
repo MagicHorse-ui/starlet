@@ -41,6 +41,13 @@ private:
     std::atomic<std::uint64_t> hits_{0}, misses_{0}, rejected_{0}, stored_{0}, store_failures_{0};
 };
 
+// What link_program and GlesProgramCache::load did on the calling thread since it started.
+struct ProgramWork {
+    unsigned loaded = 0, compiled = 0;
+    double read_ms = 0, driver_ms = 0;
+};
+const ProgramWork& program_work();
+
 // A linked program for these sources: the cached binary, or compiled, linked and
 // stored. Throws on compile or link errors.
 unsigned link_program(const std::string& vertex, const std::string& fragment, GlesProgramCache&);

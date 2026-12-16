@@ -586,7 +586,7 @@ struct GlesDirect::Impl {
     GlesDirectStats stats;
     std::vector<std::unique_ptr<Program>> programs;
     // GL thread.
-    std::unique_ptr<GlesProgramCache> program_cache;
+    std::unique_ptr<GlesProgramCache> program_cache, internal_cache;
     // Declared after the cache it fills, so it stops first.
     std::unique_ptr<GlesProgramBuilder> builder;
     std::unique_ptr<ProgramList> program_list; // GL thread.
@@ -985,9 +985,11 @@ struct GlesDirect::Impl {
             glGenVertexArrays(1, &vao); glGenBuffers(1, &vbo); glGenBuffers(1, &ibo); glGenBuffers(1, &ubo); glGenBuffers(1, &dynamic_vbo);
             glBindVertexArray(vao); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo); glBindVertexArray(0);
             program_cache = std::make_unique<GlesProgramCache>(limits.program_cache);
+            internal_cache = std::make_unique<GlesProgramCache>(program_cache->enabled() ? limits.program_cache + "/internal" : "");
             gl_check("direct renderer initialization");
             if (limits.shading == DirectShading::fast && program_cache->enabled() && limits.background_programs)
-                builder = std::make_unique<GlesProgramBuilder>(*program_cache, limits.program_lists, fetch, 2u, limits.builder_policy);
+                builder = std::make_unique<GlesProgramBuilder>(*program_cache, limits.program_lists, fetch, 2u, limits.builder_policy,
+                    GlesInternalPrograms{internal_cache.get(), [this](const auto& words) { return internal_sources(words); }});
         }, true);
     }
     ~Impl() {
@@ -1256,6 +1258,17 @@ struct GlesDirect::Impl {
         found->used = ++sequence; found->segment = segment;
         evict_programs(found);
         return *found;
+    }
+    inline static const std::vector<std::uint32_t> palette_words{internal_program_word, 0, 0, 0}, compose_words{internal_program_word, 0, 1, 0};
+    std::optional<GlesInternalPrograms::Sources> internal_sources(const std::vector<std::uint32_t>& words) const {
+        if (words == palette_words) return GlesInternalPrograms::Sources{palette_vertex, palette_fragment};
+        if (words == compose_words) return GlesInternalPrograms::Sources{palette_vertex, compose_fragment};
+        return target.internal_sources ? target.internal_sources(words) : std::nullopt;
+    }
+    // GL thread.
+    GLuint link_internal(const std::vector<std::uint32_t>& words, const std::string& vertex, const std::string& fragment) {
+        if (program_list && !words.empty()) program_list->record(words);
+        return gx::link_program(vertex, fragment, *internal_cache);
     }
     // GL thread.
     void link_program(Program& p) {
@@ -1927,9 +1940,7 @@ struct GlesDirect::Impl {
             sync_stats::Task timed("seg: palette lookup");
             settle_copy(from);
             if (!palette_program) {
-                // Internal like the renderer's copy programs: not cached, listed or counted as a GX program.
-                GlesProgramCache uncached{""};
-                palette_program = gx::link_program(palette_vertex, palette_fragment, uncached);
+                palette_program = link_internal(palette_words, palette_vertex, palette_fragment);
                 glUseProgram(palette_program);
                 glUniform1i(glGetUniformLocation(palette_program, "uIndices"), 0);
                 glUniform1i(glGetUniformLocation(palette_program, "uPalette"), 1);
@@ -2013,8 +2024,7 @@ struct GlesDirect::Impl {
             sync_stats::Task timed("seg: compose copies");
             for (const auto& part : *parts) settle_copy(part.texture);
             if (!compose_program) {
-                GlesProgramCache uncached{""};
-                compose_program = gx::link_program(palette_vertex, compose_fragment, uncached);
+                compose_program = link_internal(compose_words, palette_vertex, compose_fragment);
                 glUseProgram(compose_program);
                 glUniform1i(glGetUniformLocation(compose_program, "uSource"), 0);
                 compose_offset = glGetUniformLocation(compose_program, "uOffset");
@@ -3736,6 +3746,9 @@ GlesDirect::GlesDirect(GlesDirectLimits limits, FramebufferFetch fetch, Target t
 GlesDirect::~GlesDirect() = default;
 void GlesDirect::draw(const State& state, const Draw& draw, MemoryReader& memory, TextureCmprModel cmpr) {
     impl_->draw(state, draw, memory, cmpr);
+}
+unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, const std::string& vertex, const std::string& fragment) {
+    return impl_->link_internal(words, vertex, fragment);
 }
 void GlesDirect::flush() { impl_->flush(); }
 void GlesDirect::discard_draws() { impl_->flush(true); }

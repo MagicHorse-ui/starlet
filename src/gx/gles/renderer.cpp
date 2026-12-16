@@ -25,6 +25,9 @@
 #include <thread>
 #include <type_traits>
 #include <tuple>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 
 namespace starlet::gx {
 namespace {
@@ -293,13 +296,46 @@ struct GlesRenderer::Impl {
     const int render_width = efb_width / divisor, render_height = efb_height / divisor, render_strip_height = efb_strip_height / divisor;
     // Internal shaders address EFB rows from the top, as GX does, through GX_EFB_TOP. Those that fetch
     // EFB texels (reads_efb) do so by EFB pixel.
-    GLuint link_efb_program(GlesDrawPipeline pipeline, bool reads_efb = true) const {
+    void define_efb(GlesDrawPipeline& pipeline, bool reads_efb) const {
         const auto end = pipeline.fragment.find('\n') + 1;
         pipeline.fragment.insert(end, "#define GX_EFB_TOP " + std::to_string(efb_height - 1) + "\n#define GX_STRIP_TOP " +
                                           std::to_string(efb_strip_height - 1) + "\n");
         if (reads_efb && divisor > 1)
             pipeline.fragment.insert(end, "#define texelFetch(image,pixel,lod) texelFetch(image,(pixel)/" + std::to_string(divisor) + ",lod)\n");
-        return link_program(pipeline);
+    }
+    GLuint link_efb_program(GlesDrawPipeline pipeline, bool reads_efb = true) const {
+        define_efb(pipeline, reads_efb);
+        return link_internal(pipeline);
+    }
+    // GL thread: one of the renderer's own programs, from the program cache when there is one;
+    // words list it (see GlesDirect::link_internal).
+    GLuint link_internal(const GlesDrawPipeline& pipeline, const std::vector<std::uint32_t>& words = {}) const {
+        auto* cached = shared_direct.load(std::memory_order_acquire);
+        return cached ? cached->link_internal(words, pipeline.vertex, pipeline.fragment) : link_program(pipeline);
+    }
+    // The programs whose first use comes during play, by what their sources depend on.
+    enum class Internal : std::uint32_t { resident_copy = 1, strip_copy, strip_tiles };
+    GLuint link_internal(Internal kind, std::uint32_t mode = 0, std::uint32_t count = 0) const {
+        return link_internal(internal_pipeline(kind, mode, count), {internal_program_word, std::uint32_t(kind), mode, count});
+    }
+    GlesDrawPipeline internal_pipeline(Internal kind, std::uint32_t mode, std::uint32_t count) const {
+        switch (kind) {
+        case Internal::resident_copy: return resident_pipeline(mode, count);
+        case Internal::strip_copy: return strip_pipeline(mode, count);
+        case Internal::strip_tiles: return tiles_pipeline();
+        }
+        throw std::logic_error("unknown internal program");
+    }
+    std::optional<GlesInternalPrograms::Sources> internal_sources(const std::vector<std::uint32_t>& words) const {
+        if (words.size() != 4 || words[0] != internal_program_word || words[1] < std::uint32_t(Internal::resident_copy) ||
+            words[1] > std::uint32_t(Internal::strip_tiles)) return std::nullopt;
+        const auto kind = Internal(words[1]);
+        const auto copy = copy_of_mode(words[2]);
+        const auto limit = kind == Internal::strip_tiles ? 0 : kind == Internal::strip_copy ? draw_targets : unsigned(merged_targets);
+        const bool fast_format = copy.format == 1 || copy.format == 4 || copy.format == 6 || (copy.format >= 7 && copy.format <= 10);
+        if (words[3] > limit || (limit && !words[3]) || copy.format > 12 || ((words[2] & copy_mode_fast) && !fast_format)) return std::nullopt;
+        auto p = internal_pipeline(kind, words[2], words[3]);
+        return GlesInternalPrograms::Sources{std::move(p.vertex), std::move(p.fragment)};
     }
     // GLSL constant uEfb: the EFB frame size in pixels.
     std::string efb_size_glsl() const { return size_glsl(efb_width, efb_height); }
@@ -436,13 +472,16 @@ struct GlesRenderer::Impl {
         tile_column = (column + t.rectangle.width + 1) & ~1;
         return {tile_framebuffer, column};
     }
+    static GlesDrawPipeline tiles_pipeline() {
+        GlesDrawPipeline p;
+        p.vertex = "#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
+        p.fragment = "#version 310 es\nprecision highp float;\nprecision highp int;\nuniform highp sampler2D uTiles;\nuniform int uShift;\n"
+                     "layout(location=0) out vec4 color;\nvoid main(){color=texelFetch(uTiles,ivec2(gl_FragCoord.xy)+ivec2(uShift,0),0);}";
+        return p;
+    }
     void settle_tiles() {
         if (!tile_program) {
-            GlesDrawPipeline p;
-            p.vertex = "#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
-            p.fragment = "#version 310 es\nprecision highp float;\nprecision highp int;\nuniform highp sampler2D uTiles;\nuniform int uShift;\n"
-                         "layout(location=0) out vec4 color;\nvoid main(){color=texelFetch(uTiles,ivec2(gl_FragCoord.xy)+ivec2(uShift,0),0);}";
-            tile_program = link_program(p);
+            tile_program = link_internal(Internal::strip_tiles);
             ++stats.shader_compiles;
             glUseProgram(tile_program);
             glUniform1i(glGetUniformLocation(tile_program, "uTiles"), 0);
@@ -710,7 +749,7 @@ void main(){
  ivec2 t=ivec2((b>>5)*8+(b&7),o.y*4+((b&31)>>3));
  color=vec4(texelFetch(uCopy,t,0).r,texelFetch(uCopy,t+ivec2(1,0),0).r,texelFetch(uCopy,t+ivec2(2,0),0).r,texelFetch(uCopy,t+ivec2(3,0),0).r);
 })GLSL";
-            pack_program = link_program(pipeline);
+            pack_program = link_internal(pipeline);
             ++stats.shader_compiles;
             glUseProgram(pack_program);
             glUniform1i(glGetUniformLocation(pack_program, "uCopy"), 0);
@@ -965,9 +1004,46 @@ void main(){
         q.done.wait(lock, [&] { return q.completed >= target || q.failure; });
         if (q.failure) std::rethrow_exception(q.failure);
     }
+    // A GL thread task that takes this long is a visible freeze: the log says what it waited for.
+    static constexpr double stall_ms = 100;
+    static constexpr unsigned max_stalls = 40;
+    const std::chrono::steady_clock::time_point created = std::chrono::steady_clock::now();
+    unsigned stalls = 0;
+    struct StallLog {
+        struct Usage {
+            double cpu_ms = 0;
+            long faults = 0;
+        };
+        static Usage usage() {
+#ifdef __linux__
+            rusage u{};
+            getrusage(RUSAGE_THREAD, &u);
+            return {(u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1e3 + (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e3, u.ru_majflt};
+#else
+            return {};
+#endif
+        }
+        explicit StallLog(Impl& i) : impl(i) {}
+        ~StallLog() {
+            const auto now = std::chrono::steady_clock::now();
+            const double wall = std::chrono::duration<double, std::milli>(now - start).count();
+            if (wall < stall_ms || ++impl.stalls > max_stalls) return;
+            const auto end = usage();
+            const auto& work = program_work();
+            std::fprintf(stderr, "GL thread: %.0f ms in one task at %.1f s: CPU %.0f ms, %ld major faults; %u shaders compiled, %u loaded "
+                        "(files %.0f ms, driver %.0f ms)\n", wall, std::chrono::duration<double>(now - impl.created).count(),
+                        end.cpu_ms - before.cpu_ms, end.faults - before.faults, work.compiled - programs.compiled,
+                        work.loaded - programs.loaded, work.read_ms - programs.read_ms, work.driver_ms - programs.driver_ms);
+        }
+        Impl& impl;
+        const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        const Usage before = usage();
+        const ProgramWork programs = program_work();
+    };
     // Runs one task on the GL thread. A failure latches; the recording thread sees it next.
     void run_task(std::function<void()>& op) {
         auto& q = submission;
+        StallLog stall(*this);
         try {
             op();
             if (!pending_reads.empty()) collect_snapshots();
@@ -1119,7 +1195,8 @@ void main(){
         [&g](std::function<void()> op, bool wait) { g.execute(std::move(op), wait, true); }, strip_framebuffer, divisor,
         [&g] { return g.settle_strip(); },
         [&g](bool strip) { g.render_tile_copies(); g.settle_clear(); if (strip && !g.tiles.empty()) g.settle_strip(); },
-        [&g](const GlesDirect::StripTile& tile) { return g.place_tile(tile); }, [&g](unsigned texture) { g.settle_copy(texture); }});
+        [&g](const GlesDirect::StripTile& tile) { return g.place_tile(tile); }, [&g](unsigned texture) { g.settle_copy(texture); },
+        [&g](const std::vector<std::uint32_t>& words) { return g.internal_sources(words); }});
         shared_direct.store(direct.get(), std::memory_order_release);
     }
     void flush_direct() {
@@ -1438,7 +1515,7 @@ texels[uOffset+p.y*uSource.w+p.x]=packUnorm4x8(texelFetch(uImage,uSource.xy+p,0)
             p.fragment = "#version 310 es\nprecision highp float;precision highp int;\nuniform sampler2D uImage;uniform bool uFromRgba6;layout(location=0)out vec4 color;\n";
             p.fragment += efb_format_glsl();
             p.fragment += "void main(){uvec4 c=uvec4(floor(texelFetch(uImage,ivec2(gl_FragCoord.xy),0)*255.0+0.5));color=vec4(gx_reinterpret_efb(c,uFromRgba6))/255.0;}";
-            format_program = link_program(p);
+            format_program = link_internal(p);
             ++stats.shader_compiles;
             glUseProgram(format_program);
             glUniform1i(glGetUniformLocation(format_program,"uImage"),0);
@@ -1569,7 +1646,7 @@ void main(){
                         " highp vec2 p=vec2(uTaps.x+gl_FragCoord.x,uEfb.y-uTaps.y-gl_FragCoord.y)/uEfb;\n"
                         " highp vec2 d=vec2(0.0,uTaps.z/uEfb.y);\n"
                         " color=vec4(0.5*(texture(uImage,p+d).rgb+texture(uImage,p-d).rgb),1.0);\n}\n";
-        copy_rgb_taps_program = link_program(taps);
+        copy_rgb_taps_program = link_internal(taps);
         glUseProgram(copy_rgb_taps_program);
         glUniform1i(glGetUniformLocation(copy_rgb_taps_program, "uImage"), 0);
         copy_rgb_taps = glGetUniformLocation(copy_rgb_taps_program, "uTaps");
@@ -1677,6 +1754,16 @@ void main(){
                (std::uint32_t(p.luminance) << 10) | (std::uint32_t(p.depth) << 11) | (std::uint32_t(fast_copy(p)) << 12) |
                (std::uint32_t(p.filtered()) << 13) | (std::uint32_t(p.split || p.strip) << 16);
     }
+    static constexpr std::uint32_t copy_mode_fast = 1u << 12;
+    // A copy with the mode's fields; a split one for copies that read the strip.
+    static TextureCopy copy_of_mode(std::uint32_t mode) {
+        TextureCopy p;
+        p.format = mode & 0xff;
+        p.half_scale = mode >> 8 & 1; p.rgba6 = mode >> 9 & 1; p.luminance = mode >> 10 & 1; p.depth = mode >> 11 & 1;
+        if (mode >> 13 & 1) p.filter = {1, 62, 1};
+        p.split = mode >> 16 & 1;
+        return p;
+    }
     // Resident copies queued while nothing else has reached the renderer: the EFB they read is
     // the same. Copies whose pass differs only in its target render in one pass (flush_copies),
     // and so do same-size copies of other strip rectangles (strip_run).
@@ -1761,54 +1848,18 @@ vec4 decode(ivec4 c){
  return vec4(d)/255.0;
 }
 )GLSL";
-    // Renders copy plans[0] into the targets of count copies in one pass: a blit writes every
-    // draw buffer (each target's swizzle follows its own copy's format), and a copy program
-    // writes the same value to each of its outputs.
-    void resident_pass(const TextureCopy* plans, const GlesDirect::ResidentTarget* targets, unsigned count) {
-        const TextureCopy& p = plans[0];
-        const bool fast = fast_copy(p);
-        // The program reads rows below the frame from the strip's target, as for a split copy.
-        const bool below = p.split || p.strip;
-        if (below && fast && !blit_copy(p))
-            throw std::runtime_error("fast EFB copies into the rows below the frame need the blit");
-        if (count > 1) attach_merged(targets, count);
-        const GLuint destination = count > 1 ? merge_framebuffer : targets[0].framebuffer;
-        if (blit_copy(p)) {
-            fullscreen_state();
-            // Set before the blit: on Mali, changing a target the queued blit writes waits for it.
-            glActiveTexture(GL_TEXTURE0);
-            for (unsigned i = 0; i < count; ++i) set_copy_swizzle(plans[i], targets[i].texture);
-            const int top = p.strip ? EfbLayout::rows : efb_height;
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, p.strip ? strip_framebuffer : color_framebuffer ? color_framebuffer : framebuffer);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, destination);
-            const GLenum filter = p.half_scale ? GL_LINEAR : GL_NEAREST;
-            if (p.split) {
-                // Rows from the frame's target, then the rest from the strip's; destination row r
-                // holds EFB row p.y + r (times two for half scale), as for one blit.
-                const int frame_rows = efb_height - p.y, below = p.height - frame_rows, scale = p.half_scale ? 2 : 1;
-                blit_efb({p.x, 0, p.width, frame_rows}, 0, frame_rows / scale, p.destination_width(), 0, filter);
-                glBindFramebuffer(GL_READ_FRAMEBUFFER, strip_framebuffer);
-                blit_efb({p.x, efb_strip_height - below, p.width, below}, 0, p.destination_height(), p.destination_width(),
-                         frame_rows / scale, filter);
-            } else
-                blit_efb({p.x, top - p.y - p.height, p.width, p.height}, 0, p.destination_height(), p.destination_width(), 0, filter);
-            if (count > 1) detach_merged(count);
-            glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
-            gl_check("resident EFB texture blit");
-            return;
-        }
-        const std::uint32_t mode = copy_mode(p) | (std::uint32_t(count - 1) << 14);
-        auto found = std::find_if(resident_programs.begin(), resident_programs.end(), [&](const auto& r) { return r.mode == mode; });
-        if (found == resident_programs.end()) {
-            GlesDrawPipeline pipeline;
-            pipeline.vertex = "#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
-            // Mirrors decode_texture_copy: copy encoding followed by its sample-format decode,
-            // with the copy mode fixed at compile time.
-            if (fast) pipeline.fragment = fast_copy_fragment(p);
-            else pipeline.fragment = "#version 310 es\nprecision highp float;\nprecision highp int;\n#define FORMAT " + std::to_string(int(p.format)) +
-                "\n#define HALF " + std::to_string(int(p.half_scale)) + "\n#define RGBA6 " + std::to_string(int(p.rgba6)) +
-                "\n#define LUMINANCE " + std::to_string(int(p.luminance)) + "\n#define DEPTH " + std::to_string(int(p.depth)) +
-                "\n#define FILTER " + std::to_string(int(p.filtered())) + "\n#define SPLIT " + std::to_string(int(below)) + R"GLSL(
+    GlesDrawPipeline resident_pipeline(std::uint32_t mode, unsigned count) const {
+        const TextureCopy p = copy_of_mode(mode);
+        const bool fast = mode & copy_mode_fast, below = p.split;
+        GlesDrawPipeline pipeline;
+        pipeline.vertex = "#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
+        // Mirrors decode_texture_copy: copy encoding followed by its sample-format decode,
+        // with the copy mode fixed at compile time.
+        if (fast) pipeline.fragment = fast_copy_fragment(p);
+        else pipeline.fragment = "#version 310 es\nprecision highp float;\nprecision highp int;\n#define FORMAT " + std::to_string(int(p.format)) +
+            "\n#define HALF " + std::to_string(int(p.half_scale)) + "\n#define RGBA6 " + std::to_string(int(p.rgba6)) +
+            "\n#define LUMINANCE " + std::to_string(int(p.luminance)) + "\n#define DEPTH " + std::to_string(int(p.depth)) +
+            "\n#define FILTER " + std::to_string(int(p.filtered())) + "\n#define SPLIT " + std::to_string(int(below)) + R"GLSL(
 uniform highp sampler2D uImage;
 #if SPLIT
 uniform highp sampler2D uStrip;
@@ -1864,10 +1915,52 @@ ivec4 pair(int x,int y){
 #endif
  color=decode(c);
 })GLSL";
-            if (count > 1) pipeline.fragment = with_outputs(pipeline.fragment, count);
+        if (count > 1) pipeline.fragment = with_outputs(pipeline.fragment, count);
+        define_efb(pipeline, true);
+        return pipeline;
+    }
+    // Renders copy plans[0] into the targets of count copies in one pass: a blit writes every
+    // draw buffer (each target's swizzle follows its own copy's format), and a copy program
+    // writes the same value to each of its outputs.
+    void resident_pass(const TextureCopy* plans, const GlesDirect::ResidentTarget* targets, unsigned count) {
+        const TextureCopy& p = plans[0];
+        const bool fast = fast_copy(p);
+        // The program reads rows below the frame from the strip's target, as for a split copy.
+        const bool below = p.split || p.strip;
+        if (below && fast && !blit_copy(p))
+            throw std::runtime_error("fast EFB copies into the rows below the frame need the blit");
+        if (count > 1) attach_merged(targets, count);
+        const GLuint destination = count > 1 ? merge_framebuffer : targets[0].framebuffer;
+        if (blit_copy(p)) {
+            fullscreen_state();
+            // Set before the blit: on Mali, changing a target the queued blit writes waits for it.
+            glActiveTexture(GL_TEXTURE0);
+            for (unsigned i = 0; i < count; ++i) set_copy_swizzle(plans[i], targets[i].texture);
+            const int top = p.strip ? EfbLayout::rows : efb_height;
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, p.strip ? strip_framebuffer : color_framebuffer ? color_framebuffer : framebuffer);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, destination);
+            const GLenum filter = p.half_scale ? GL_LINEAR : GL_NEAREST;
+            if (p.split) {
+                // Rows from the frame's target, then the rest from the strip's; destination row r
+                // holds EFB row p.y + r (times two for half scale), as for one blit.
+                const int frame_rows = efb_height - p.y, below = p.height - frame_rows, scale = p.half_scale ? 2 : 1;
+                blit_efb({p.x, 0, p.width, frame_rows}, 0, frame_rows / scale, p.destination_width(), 0, filter);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, strip_framebuffer);
+                blit_efb({p.x, efb_strip_height - below, p.width, below}, 0, p.destination_height(), p.destination_width(),
+                         frame_rows / scale, filter);
+            } else
+                blit_efb({p.x, top - p.y - p.height, p.width, p.height}, 0, p.destination_height(), p.destination_width(), 0, filter);
+            if (count > 1) detach_merged(count);
+            glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+            gl_check("resident EFB texture blit");
+            return;
+        }
+        const std::uint32_t mode = copy_mode(p) | (std::uint32_t(count - 1) << 14);
+        auto found = std::find_if(resident_programs.begin(), resident_programs.end(), [&](const auto& r) { return r.mode == mode; });
+        if (found == resident_programs.end()) {
             ResidentProgram created;
             created.mode = mode;
-            created.name = link_efb_program(pipeline);
+            created.name = link_internal(Internal::resident_copy, copy_mode(p), count);
             ++stats.shader_compiles;
             glUseProgram(created.name);
             glUniform1i(glGetUniformLocation(created.name, "uImage"), 0);
@@ -1914,6 +2007,24 @@ ivec4 pair(int x,int y){
         gl_check("resident EFB texture copy");
     }
     std::uint32_t strip_mode(const TextureCopy& p) const { return blit_copy(p) ? 0 : copy_mode(p); }
+    GlesDrawPipeline strip_pipeline(std::uint32_t mode, unsigned count) const {
+        const TextureCopy p = copy_of_mode(mode);
+        GlesDrawPipeline pipeline;
+        pipeline.vertex = "#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
+        std::string outputs, body;
+        for (unsigned i = 0; i < count; ++i) {
+            const auto n = std::to_string(i);
+            outputs += "layout(location=" + n + ") out vec4 color" + n + ";\n";
+            const auto texel = "texelFetch(uStrip,uOrigins[" + n + "]+o,0)";
+            body += " color" + n + "=" + (mode ? "decode(ivec4(floor(" + texel + "*255.0+0.5)))" : texel) + ";\n";
+        }
+        pipeline.fragment = "#version 310 es\nprecision highp float;\nprecision highp int;\nuniform highp sampler2D uStrip;\nuniform ivec2 uOrigins[" +
+                            std::to_string(count) + "];\n" + outputs;
+        if (mode) pipeline.fragment += "#define FORMAT " + std::to_string(int(p.format)) + "\n#define RGBA6 " + std::to_string(int(p.rgba6)) +
+                                       "\n#define LUMINANCE " + std::to_string(int(p.luminance)) + "\n" + decode_copy;
+        pipeline.fragment += "void main(){\n ivec2 o=ivec2(gl_FragCoord.xy)*ivec2(1,-1);\n" + body + "}";
+        return pipeline;
+    }
     // Fills the targets of up to draw_targets copies of one size and strip_mode in one draw, each
     // from its own rectangle of source, the strip's colour or tile_color.
     // On Mali-G31 r20 every blit from the strip costs about 0.8 ms, whatever its size.
@@ -1922,22 +2033,7 @@ ivec4 pair(int x,int y){
         auto found = std::find_if(strip_programs.begin(), strip_programs.end(), [&](const auto& s) { return s.mode == mode && s.count == count; });
         if (found == strip_programs.end()) {
             StripProgram program{mode, count};
-            const auto& p = copies[0].plan;
-            GlesDrawPipeline pipeline;
-            pipeline.vertex = "#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
-            std::string outputs, body;
-            for (unsigned i = 0; i < count; ++i) {
-                const auto n = std::to_string(i);
-                outputs += "layout(location=" + n + ") out vec4 color" + n + ";\n";
-                const auto texel = "texelFetch(uStrip,uOrigins[" + n + "]+o,0)";
-                body += " color" + n + "=" + (mode ? "decode(ivec4(floor(" + texel + "*255.0+0.5)))" : texel) + ";\n";
-            }
-            pipeline.fragment = "#version 310 es\nprecision highp float;\nprecision highp int;\nuniform highp sampler2D uStrip;\nuniform ivec2 uOrigins[" +
-                                std::to_string(count) + "];\n" + outputs;
-            if (mode) pipeline.fragment += "#define FORMAT " + std::to_string(int(p.format)) + "\n#define RGBA6 " + std::to_string(int(p.rgba6)) +
-                                           "\n#define LUMINANCE " + std::to_string(int(p.luminance)) + "\n" + decode_copy;
-            pipeline.fragment += "void main(){\n ivec2 o=ivec2(gl_FragCoord.xy)*ivec2(1,-1);\n" + body + "}";
-            program.name = link_program(pipeline);
+            program.name = link_internal(Internal::strip_copy, mode, count);
             ++stats.shader_compiles;
             glUseProgram(program.name);
             glUniform1i(glGetUniformLocation(program.name, "uStrip"), 0);
@@ -2179,7 +2275,7 @@ void GlesRenderer::Impl::pack_efb(GLuint target, int x, int y, int width, int he
             "if(p.x>=uPosition.w){color=texelFetch(uColor,uPosition.xy+ivec2(p.x-uPosition.w,p.y)*uPosition.z,0);return;}"
             "uint z=uint(roundEven(texelFetch(uDepth,uPosition.xy+p*uPosition.z,0).r*16777215.0));"
             "color=vec4(uvec4((z>>16u)&255u,(z>>8u)&255u,z&255u,255u))/255.0;}";
-        depth_read_program=link_program(p);++stats.shader_compiles;
+        depth_read_program=link_internal(p);++stats.shader_compiles;
         glUseProgram(depth_read_program);
         glUniform1i(glGetUniformLocation(depth_read_program,"uDepth"),0);
         glUniform1i(glGetUniformLocation(depth_read_program,"uColor"),1);
@@ -2364,7 +2460,7 @@ void GlesRenderer::Impl::bloom_resources() {
     for (unsigned i = 0; i < 4; ++i) {
         GlesDrawPipeline pipeline;
         pipeline.vertex = vertex; pipeline.fragment = fragments[i];
-        b.programs[i] = link_program(pipeline);
+        b.programs[i] = link_internal(pipeline);
         ++stats.shader_compiles;
         glUseProgram(b.programs[i]);
         glUniform1i(glGetUniformLocation(b.programs[i], "uImage"), 0);

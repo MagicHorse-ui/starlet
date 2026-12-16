@@ -64,7 +64,10 @@ void stores_and_loads(const std::string& directory) {
         check(entries(directory).size() == 1, "one entry file written, no temporary left");
     }
     GlesProgramCache cache(directory);
-    check(cache.load("vs", "fs") != 0, "next run loads the stored binary");
+    const auto before = starlet::gx::program_work();
+    check(starlet::gx::link_program("vs", "fs", cache) != 0, "next run loads the stored binary");
+    check(starlet::gx::program_work().loaded == before.loaded + 1 && starlet::gx::program_work().compiled == before.compiled,
+          "a cached program is loaded, not compiled");
     check(fake::loaded_binary == fake::program_binary, "driver receives the stored bytes");
     check(!cache.load("vs", "fs2"), "different fragment source misses");
     check(!cache.load("vs2", "fs"), "different vertex source misses");

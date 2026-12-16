@@ -3,6 +3,7 @@
 #include <GLES3/gl32.h>
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -14,6 +15,13 @@ namespace starlet::gx {
 namespace {
 constexpr char magic[8] = {'G', 'X', 'P', 'R', 'O', 'G', '0', '1'};
 constexpr std::uint64_t fnv_basis = 14695981039346656037ull;
+
+thread_local ProgramWork work;
+struct Timed {
+    double& total;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    ~Timed() { total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); }
+};
 
 std::uint64_t fnv(std::uint64_t h, const void* data, std::size_t size) {
     const auto* p = static_cast<const unsigned char*>(data);
@@ -58,6 +66,7 @@ struct Reader {
     }
 };
 bool read_file(const std::string& path, std::vector<unsigned char>& out) {
+    Timed timed{work.read_ms};
     auto* file = std::fopen(path.c_str(), "rb");
     if (!file) return false;
     bool ok = !std::fseek(file, 0, SEEK_END);
@@ -156,6 +165,7 @@ unsigned GlesProgramCache::load(const std::string& vertex, const std::string& fr
         return 0;
     }
     pending_error("program cache load");
+    Timed timed{work.driver_ms};
     const auto program = glCreateProgram();
     if (!program) throw std::runtime_error("GLES program allocation failed");
     glProgramBinary(program, format, binary, static_cast<GLsizei>(size));
@@ -168,6 +178,7 @@ unsigned GlesProgramCache::load(const std::string& vertex, const std::string& fr
         return 0;
     }
     ++hits_;
+    ++work.loaded;
     return program;
 }
 
@@ -224,8 +235,12 @@ unsigned compile(GLenum kind, const std::string& source) {
 }
 } // namespace
 
+const ProgramWork& program_work() { return work; }
+
 unsigned link_program(const std::string& vertex_source, const std::string& fragment_source, GlesProgramCache& cache) {
     if (const auto cached = cache.load(vertex_source, fragment_source)) return cached;
+    Timed timed{work.driver_ms};
+    ++work.compiled;
     GLuint vertex = 0, fragment = 0, program = 0;
     try {
         vertex = compile(GL_VERTEX_SHADER, vertex_source);
