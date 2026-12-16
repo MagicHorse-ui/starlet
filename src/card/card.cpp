@@ -109,6 +109,7 @@ int replace_file(const std::string& folder, const std::string& name, const std::
         unlink(temporary.c_str());
         return error;
     }
+    unlink((path + ".tmp").c_str());  // An unfinished write of v0.4.2 or older.
     const int dir = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir >= 0) {
         fsync(dir);
