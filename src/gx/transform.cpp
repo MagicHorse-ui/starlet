@@ -330,10 +330,7 @@ TransformStatus capture_transform_pipeline(const State& s, const VertexLayout& l
     for (unsigned i = 0; i < p.texgen_count; ++i) {
         const auto t = s.texgen(static_cast<std::uint8_t>(i));
         const auto post = s.xf(static_cast<std::uint16_t>(0x1050+i));
-        // The texgen register holds 18 bits and the post-transform register 9; the SDK's
-        // unmasked field writes can set bits above them, which the hardware never sees.
-        if ((s.xf(static_cast<std::uint16_t>(0x1040+i)) & 0x3ffffu & ~0x3fff6u) || (post & 0x1ffu & ~0x13fu))
-            return fail(TransformError::unsupported_state, "reserved texgen bits");
+        // Unused bits are ignored: GX_IDENTITY as a post matrix reaches this register as row -4.
         p.texgens[i] = {t.type, t.source_row, t.input_abc1, t.projected,
                        (post & 256u) != 0, static_cast<std::uint8_t>(post & 63u)};
         if (t.type == 1) { p.texgens[i].emboss_source = t.bump_source; p.texgens[i].emboss_light = t.bump_light; }

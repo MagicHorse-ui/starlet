@@ -347,10 +347,13 @@ void failures_and_keys() {
     f.texgen(0,2,false,false,2); f.texgen(1,2,false,false,2);
     require(f.capture(v).status.error==TransformError::unsupported_state,"duplicate SRTG color0 rejected");
     f.texgen(0,5,false,false,1); require(f.capture(v).status.error==TransformError::unsupported_state,"emboss without an earlier source fails explicitly");
-    // Bits above the 18-bit texgen and 9-bit post registers do not exist; bits inside them that do nothing are rejected.
-    f.texgen(0,5,false); f.xf(0x1040,0xffff4000u|(5u<<7)); f.xf(0x1050,0xfffffe00u|61u); ok(f.capture(v));
-    f.xf(0x1040,(5u<<7)|1u); require(f.capture(v).status.error==TransformError::unsupported_state,"reserved texgen bit 0 rejected");
-    f.xf(0x1040,5u<<7); f.xf(0x1050,61u|64u); require(f.capture(v).status.error==TransformError::unsupported_state,"reserved post bit 6 rejected");
+    f.texgen(0,5,false); f.xf(0x1040,0xffff4009u|(5u<<7)); f.xf(0x1050,0xfffffec0u|61u);
+    const auto spare=f.capture(v); ok(spare);
+    require(spare.snapshot->pipeline.texgens[0].post_row==61&&!spare.snapshot->pipeline.texgens[0].normalize,"unused texgen and post bits are ignored");
+    f.xf(0x1012,1); f.xf(0x1050,0xfffffffcu);
+    const auto identity_post=f.capture(v); ok(identity_post);
+    require(identity_post.snapshot->pipeline.texgens[0].post_row==60&&identity_post.snapshot->pipeline.texgens[0].normalize,"post matrix row -4 reads rows 60 to 62");
+    f.xf(0x1012,0); f.xf(0x1040,5u<<7);
     f.xf(0x1050,61u);
     f.texgen(0,5,false); v.matrix_indices[1]=63; require(f.capture(v).status.error==TransformError::invalid_matrix,"2-row matrix cannot start at 63");
     v.matrix_indices[1]=62; f.f(62*4,1); f.f(63*4+1,1); ok(f.capture(v));
