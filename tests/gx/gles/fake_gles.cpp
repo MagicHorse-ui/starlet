@@ -91,6 +91,8 @@ unsigned retrievable_hints = 0;
 const char* renderer_name = "private dispatch fixture";
 // Shader sources in compile order; depth state as last set.
 std::vector<std::string> shader_sources;
+std::set<GLuint> deleted_programs;
+std::vector<std::string> extensions;
 std::vector<GLenum> invalidated;
 // Per invalidated attachment: the framebuffer and the texture attached there.
 std::vector<GLuint> invalidated_framebuffers, invalidated_textures;
@@ -280,7 +282,7 @@ GLuint glCreateProgram(void) { return ++fake::next; }
 GLuint glCreateShader(GLenum type) { return ++fake::next; }
 void glDeleteBuffers(GLsizei n, const GLuint *buffers) { for (GLsizei i = 0; i < n; ++i) fake::buffers.erase(buffers[i]); }
 void glDeleteFramebuffers(GLsizei n, const GLuint *framebuffers) {}
-void glDeleteProgram(GLuint program) {}
+void glDeleteProgram(GLuint program) { fake::deleted_programs.insert(program); }
 void glDeleteRenderbuffers(GLsizei n, const GLuint *renderbuffers) {}
 void glDeleteShader(GLuint shader) {}
 void glDeleteSync(GLsync sync) {}
@@ -398,6 +400,9 @@ void glGetIntegerv(GLenum pname, GLint *data) {
     case GL_MINOR_VERSION:
         *data = 1;
         break;
+    case GL_NUM_EXTENSIONS:
+        *data = static_cast<GLint>(fake::extensions.size());
+        break;
     case GL_MAX_DRAW_BUFFERS:
     case GL_MAX_COLOR_ATTACHMENTS:
         *data = fake::draw_buffer_limit;
@@ -450,7 +455,9 @@ void glProgramBinary(GLuint, GLenum format, const void *binary, GLsizei length) 
 }
 void glGetShaderInfoLog(GLuint shader, GLsizei bufSize, GLsizei *length, GLchar *infoLog) {}
 void glGetShaderiv(GLuint shader, GLenum pname, GLint *params) { *params = GL_TRUE; }
-const GLubyte *glGetStringi(GLenum,GLuint) { return nullptr; }
+const GLubyte *glGetStringi(GLenum name, GLuint index) {
+    return name == GL_EXTENSIONS && index < fake::extensions.size() ? reinterpret_cast<const GLubyte *>(fake::extensions[index].c_str()) : nullptr;
+}
 const GLubyte *glGetString(GLenum name) {
     if (name == GL_RENDERER) return reinterpret_cast<const GLubyte *>(fake::renderer_name);
     return reinterpret_cast<const GLubyte *>("OpenGL ES 3.1 private dispatch fixture");

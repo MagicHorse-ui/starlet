@@ -49,6 +49,7 @@ enum class Op : std::uint8_t {
     present_framebuffer = 70, present = 71, end_frame = 72,
     // Draws of captured packets (GlesRenderer::draw(DrawPacket), draw_batch): not replayable.
     packet_draw = 73,
+    fill_by_alpha = 74,
     end = 99,
 };
 
@@ -176,6 +177,9 @@ inline void get(Reader& r, EfbBloom& b) {
     for (auto& t : b.level1) { t[0] = r.f32(); t[1] = r.f32(); }
     for (auto& t : b.level2) { t[0] = r.f32(); t[1] = r.f32(); }
 }
+
+inline void put(Writer& w, const EfbAlphaFill& f) { w.raw(f.color.data(), 4); w.u8(f.threshold); }
+inline void get(Reader& r, EfbAlphaFill& f) { for (auto& c : f.color) c = r.u8(); f.threshold = r.u8(); }
 
 // The renderer settings a replay needs; program caches and background builds stay off there.
 inline void put(Writer& w, const GlesLimits& l) {

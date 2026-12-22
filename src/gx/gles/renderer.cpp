@@ -1128,6 +1128,7 @@ void main(){
         for (const auto& p : strip_programs) if (p.name) glDeleteProgram(p.name);
         if (copy_samplers[0]) glDeleteSamplers(2, copy_samplers);
         for (auto program : bloom.programs) if (program) glDeleteProgram(program);
+        if (alpha_fill.program) glDeleteProgram(alpha_fill.program);
         glDeleteFramebuffers(3, bloom.framebuffers);
         glDeleteTextures(3, bloom.textures);
         if (bloom.scene) glDeleteTextures(1, &bloom.scene);
@@ -1405,6 +1406,8 @@ void main(){
     void bloom_resources();
     void begin_bloom_gl();
     void end_bloom_gl(const EfbBloom&);
+    struct { GLuint program = 0; GLint color = -1, threshold = -1; } alpha_fill;
+    void fill_by_alpha_gl(const EfbAlphaFill&);
     void copy_display_gl(const DisplayCopy&, std::uint8_t* destination);
     void present_gl(const FramebufferView&, int width, int height, bool black);
     // Packs D24 depth as RGB8 into target; with_color appends the EFB colour as a
@@ -2529,6 +2532,45 @@ void GlesRenderer::Impl::end_bloom_gl(const EfbBloom& p) {
     glBindSampler(0, 0); glBindSampler(1, 0);
     gl_check("native bloom");
     ++stats.blooms;
+}
+bool GlesRenderer::fills_by_alpha() const {
+    return impl_->fetch != FramebufferFetch::none && impl_->limits.direct.shading == DirectShading::fast;
+}
+void GlesRenderer::fill_by_alpha(const EfbAlphaFill& fill) {
+    STARLET_GX_TRACE_RENDERER(fill_by_alpha, [&](trace::Encoder& e) { trace::put(e.w, fill); });
+    auto& g = *impl_; g.require_ready();
+    if (!fills_by_alpha()) throw std::logic_error("EFB fill by alpha needs fast shading and framebuffer fetch");
+    ++g.efb_writes;
+    g.execute([&g, fill] { g.fill_by_alpha_gl(fill); }, false);
+}
+void GlesRenderer::Impl::fill_by_alpha_gl(const EfbAlphaFill& p) {
+    auto& f = alpha_fill;
+    if (!f.program) {
+        const bool arm = fetch == FramebufferFetch::arm;
+        GlesDrawPipeline pipeline;
+        pipeline.vertex = "#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
+        pipeline.fragment = std::string("#version 310 es\n#extension ") + (arm ? "GL_ARM_shader_framebuffer_fetch" : "GL_EXT_shader_framebuffer_fetch") +
+            " : require\nprecision highp float;\nuniform vec4 uColor;\nuniform float uThreshold;\nlayout(location=0) " +
+            (arm ? "out" : "inout") + " vec4 color;\nvoid main(){\n if(" + (arm ? "gl_LastFragColorARM" : "color") +
+            ".a<uThreshold)discard;\n color=uColor;\n}\n";
+        f.program = link_internal(pipeline);
+        ++stats.shader_compiles;
+        f.color = glGetUniformLocation(f.program, "uColor");
+        f.threshold = glGetUniformLocation(f.program, "uThreshold");
+    }
+    fullscreen_state();
+    // The colour and depth framebuffer keeps the render pass of the draws around the fill.
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    glViewport(0, 0, render_width, render_height);
+    glBindVertexArray(vao);
+    glEnable(GL_BLEND); glBlendEquation(GL_FUNC_ADD);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ZERO);
+    glUseProgram(f.program);
+    glUniform4f(f.color, p.color[0] / 255.0f, p.color[1] / 255.0f, p.color[2] / 255.0f, p.color[3] / 255.0f);
+    glUniform1f(f.threshold, (p.threshold + 0.5f) / 255.0f);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_BLEND);
+    gl_check("EFB fill by alpha");
 }
 void GlesRenderer::Impl::clear_efb_gl(const EfbClear& operation) {
     const bool constant = std::all_of(operation.tile.begin(),operation.tile.end(),[&](const auto& c){return c==operation.tile[0];});

@@ -49,6 +49,7 @@ public:
             copies();
             strip_copies();
             strip_tiles();
+            alpha_fill();
             efb_programs();
             renderer_.reset();
         }
@@ -323,6 +324,75 @@ private:
         const bool used = shading_ == DirectShading::fast && divisor_ == 1;
         if (drawn[1] || drawn[0] != (used ? std::uint64_t(tiles + 2) : 0)) failures_.push_back(std::string(shading_name()) + " " + name + ": " + std::to_string(drawn[0]) + " and " + std::to_string(drawn[1]) + " tiles");
         std::printf("shaders: %s strip tiles: %llu of %d, %zu bytes compared\n", shading_name(), (unsigned long long)drawn[0], tiles + 2, results[0].size());
+    }
+    // The fill in place writes the bytes of the draw it replaces: a full-screen quad that blends
+    // where a copy of the EFB's alpha exceeds the threshold.
+    void alpha_fill() {
+        if (!renderer_->fills_by_alpha()) return;
+        constexpr std::size_t bytes = 640 * 456 * 4;
+        const std::string name = "alpha fill";
+        std::vector<std::uint8_t> results[2];
+        std::size_t filled = 0;
+        for (int in_place = 0; in_place < 2; ++in_place) {
+            const bool ok = step(name, [&] {
+                clear(true, true);
+                std::uint32_t seed = 5;
+                const auto random = [&](unsigned below) { return ((seed = seed * 1664525u + 1013904223u) >> 16) % below; };
+                const std::uint8_t alphas[] = {0, 1, 2, 3, 4, 127, 128, 255};
+                test::Fixture f;
+                f.full_opaque_quad();
+                const auto corners = f.vertices;
+                f.bp(0x43, 1); // RGBA6.
+                f.bp(0x40, 0); f.bp(0x41, 0x18); // No depth; colour and alpha, not blended.
+                for (int i = 0; i < 400; ++i) {
+                    const float x = float(random(600)), y = float(random(420)), w = float(1 + random(200)), h = float(1 + random(200));
+                    const float at[4][2] = {{x, y}, {x + w, y}, {x + w, y + h}, {x, y + h}};
+                    const std::uint8_t color[] = {std::uint8_t(random(256)), std::uint8_t(random(256)), std::uint8_t(random(256)), alphas[random(8)]};
+                    for (unsigned v = 0; v < 4; ++v) {
+                        std::vector<std::uint8_t> word;
+                        for (float value : at[v]) test::append_float(word, value);
+                        std::copy(word.begin(), word.end(), f.vertices.begin() + v * 32);
+                        std::copy(color, color + 4, f.vertices.begin() + v * 32 + 12);
+                    }
+                    renderer_->draw_direct(f.decoder.state(), f.command(), f.memory);
+                }
+                TextureCopy p;
+                p.efb = efb_;
+                p.width = EfbLayout::width;
+                p.height = efb_.height;
+                p.rgba6 = true;
+                if (in_place) {
+                    renderer_->fill_by_alpha({{0, 0, 0, 0x80}, 1});
+                } else {
+                    p.format = 7;
+                    p.stride = EfbLayout::width / 8 * 32;
+                    renderer_->copy_texture_resident(p, memory_.get(), size_, token_);
+                    f.vertices = corners;
+                    f.bp(0x83, 0x90); f.bp(0x8b, 639u | 455u << 10 | 1u << 20); f.bp(0x97, token_ >> 5); // Linear I8.
+                    f.bp(0x32, 639); f.bp(0x33, 455); f.bp(0x28, 0x4b);
+                    f.bp(0xe2, 0x80u << 12); f.bp(0xe3, 0); f.bp(0xe0, 0x800000 | 1u << 12); f.bp(0xe1, 0x800000);
+                    f.bp(0xf6, 4 | 0x1cu << 9);
+                    f.bp(0xc0, 0x80000 | 2u << 12 | 15u << 8 | 15u << 4 | 15);
+                    f.bp(0xc1, 0x80000 | 3u << 20 | 3u << 16 | 4u << 13 | 6u << 10 | 1u << 7 | 7u << 4);
+                    f.bp(0xf3, 4u << 16 | 7u << 19); f.bp(0x42, 0x100);
+                    f.bp(0x40, 0xf); f.bp(0x41, 0x18 | 1 | 5u << 5 | 4u << 8);
+                    renderer_->draw_direct(f.decoder.state(), f.command(), f.memory);
+                }
+                p.format = 6;
+                p.stride = EfbLayout::width / 4 * 64;
+                const std::size_t offset = 1 << 20;
+                renderer_->copy_texture_resident(p, memory_.get() + offset, size_ - offset, token_ + std::uint32_t(offset));
+                renderer_->before_dma_read(memory_.get() + offset, bytes);
+                results[in_place].assign(memory_.get() + offset, memory_.get() + offset + bytes);
+            });
+            if (!ok) { failures_.push_back(std::string(shading_name()) + " " + name + ": not rendered, " + error_); return; }
+        }
+        std::size_t different = 0;
+        for (std::size_t i = 0; i < bytes; ++i) different += results[0][i] != results[1][i];
+        for (std::size_t block = 0; block < bytes; block += 64)
+            for (std::size_t texel = 0; texel < 16; ++texel) filled += results[1][block + texel * 2] == 0;
+        if (different) failures_.push_back(std::string(shading_name()) + " " + name + ": " + std::to_string(different) + " bytes differ from the copy and draw");
+        std::printf("shaders: %s alpha fill: %zu pixels without alpha, %zu bytes compared\n", shading_name(), filled, bytes);
     }
     // A whole-EFB clear in the given pixel format: a format change reinterprets the EFB.
     void clear(bool rgba6, bool constant) {

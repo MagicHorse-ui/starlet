@@ -63,7 +63,8 @@ extern std::map<GLuint, std::pair<GLintptr, GLsizeiptr>> uniform_bindings;
 extern std::array<GLuint, 4> matrix_latches;
 extern GLint uniform_alignment;
 extern GLsizeiptr element_bytes;
-extern std::vector<std::string> shader_sources;
+extern std::vector<std::string> shader_sources, extensions;
+extern std::set<GLuint> deleted_programs;
 extern std::vector<GLenum> invalidated;
 extern std::vector<GLuint> invalidated_framebuffers, invalidated_textures;
 extern unsigned scissored_clears;
@@ -2936,6 +2937,34 @@ void host_bloom() {
         check(fake::color_attachments[framebuffer] == texture, "bloom end restores the scene colour");
     check(fake::draws == draws + 4 && renderer.stats().blooms == 1, "bloom draws three levels and one additive pass");
 }
+void fill_by_alpha() {
+    GlesLimits limits; limits.direct.shading = DirectShading::fast;
+    const EfbAlphaFill fill{{0, 0, 0, 128}, 1};
+    const auto refuses = [&](GlesRenderer& renderer) {
+        try { renderer.fill_by_alpha(fill); } catch (const std::logic_error&) { return !renderer.fills_by_alpha(); }
+        return false;
+    };
+    { GlesRenderer renderer(limits); check(refuses(renderer), "a fill by alpha needs framebuffer fetch"); }
+    for (const char* extension : {"GL_ARM_shader_framebuffer_fetch", "GL_EXT_shader_framebuffer_fetch"}) {
+        const auto extensions = std::exchange(fake::extensions, {extension});
+        { GlesRenderer renderer; check(refuses(renderer), "a fill by alpha needs fast shading"); }
+        GLuint program = 0;
+        {
+            GlesRenderer renderer(limits);
+            const auto attached = fake::color_attachments;
+            const auto draws = fake::draws, copies = fake::texture_copies, blits = fake::blits;
+            fake::shader_sources.clear();
+            renderer.fill_by_alpha(fill); renderer.fill_by_alpha(fill);
+            program = fake::current_program;
+            const bool named = std::any_of(fake::shader_sources.begin(), fake::shader_sources.end(),
+                                           [&](const std::string& s) { return s.find(extension) != std::string::npos; });
+            check(renderer.fills_by_alpha() && named && fake::draws == draws + 2 && fake::texture_copies == copies &&
+                  fake::blits == blits && fake::color_attachments == attached, "a fill by alpha draws over the EFB without copying it");
+        }
+        check(program && fake::deleted_programs.count(program), "destroying a renderer releases its alpha fill program");
+        fake::extensions = extensions;
+    }
+}
 void offscreen_pass() {
     GlesLimits limits; limits.direct.shading = DirectShading::fast;
     GlesRenderer renderer(limits);
@@ -3377,6 +3406,7 @@ int main() {
         direct_submission_thread(); direct_texture_copy_readback();
         host_thread_submission(); queued_task_limit();
         host_bloom();
+        fill_by_alpha();
         offscreen_pass();
         shared_depth_snapshots();
         snapshot_layout();

@@ -88,6 +88,9 @@ frames cost no presentation pass.
 
   Copies keep 8-bit channels and the 80x57 level samples the 160x114 one, not its box-filtered half. On SP the
   frame comparison against the GX passes differed by a mean of 0.1-0.4 in static regions.
+- An alpha fill (`fill_by_alpha`, for fast direct shading with framebuffer fetch) blends a colour over the pixels whose
+  alpha exceeds a threshold and clears their alpha. It replaces a copy of the EFB's alpha and the full-screen draw that
+  tests it, so the scene stays in one render pass. `replay-all.sh --shaders` compares both byte for byte.
 - Copy and clear invalidation: a resident texture copy whose clear covers the whole EFB and rewrites an
   attachment the copy does not read (depth for colour copies; colour, alpha included, for depth copies)
   invalidates that attachment first, so the pass the copy ends does not write it back (`GlesStats::invalidations`).

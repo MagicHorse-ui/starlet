@@ -4,6 +4,7 @@
 #include "starlet/gx/gpu_completion.hpp"
 #include "starlet/gx/efb_clear.hpp"
 #include "starlet/gx/efb_peek.hpp"
+#include "starlet/gx/efb_alpha_fill.hpp"
 #include "starlet/gx/efb_bloom.hpp"
 #include "starlet/gx/display_copy.hpp"
 #include "starlet/gx/texture_copy.hpp"
@@ -60,7 +61,7 @@ struct GlesStats {
 // destruction remain available, since driver state cannot be rolled back. Validation
 // failures before mutation are recoverable.
 class GlesRenderer : public GpuCompletionBackend, public EfbClearBackend, public DisplayCopyBackend, public TextureCopyBackend, public EfbPeekBackend,
-                     public EfbBloomBackend {
+                     public EfbBloomBackend, public EfbAlphaFillBackend {
 public:
     explicit GlesRenderer(GlesLimits = {});
     ~GlesRenderer();
@@ -184,6 +185,10 @@ public:
     // 160x114 one directly instead of its box-filtered half.
     void begin_bloom() override;
     void end_bloom(const EfbBloom&) override;
+    // Reads the alpha in place, so the fill stays in the render pass a copy would end. Needs fast
+    // shading and framebuffer fetch.
+    bool fills_by_alpha() const override;
+    void fill_by_alpha(const EfbAlphaFill&) override;
     // Draws, clears and copies between these target a separate EFB-sized colour and depth
     // buffer, cleared to transparent black and the far plane; end_offscreen returns to the
     // EFB as it was. For ports whose PC code renders post-processing passes off screen

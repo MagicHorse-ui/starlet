@@ -562,6 +562,7 @@ private:
         case Op::end_offscreen: renderer_call([&] { r.end_offscreen(); }); break;
         case Op::begin_bloom: renderer_call([&] { r.begin_bloom(); }); break;
         case Op::end_bloom: { EfbBloom b; get(*in_, b); renderer_call([&] { r.end_bloom(b); }); break; }
+        case Op::fill_by_alpha: { EfbAlphaFill f; get(*in_, f); renderer_call([&] { r.fill_by_alpha(f); }); break; }
         case Op::copy_display: {
             DisplayCopy c; get(*in_, c);
             auto* destination = pointer();
