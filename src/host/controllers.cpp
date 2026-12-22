@@ -100,6 +100,12 @@ struct Controllers::Impl {
             }
             open[slot] = controller;
             char* mapping = SDL_GameControllerMapping(controller);
+            const std::string completed =
+                with_right_stick(mapping ? mapping : "", SDL_JoystickNumAxes(SDL_GameControllerGetJoystick(controller)));
+            if (!completed.empty() && SDL_GameControllerAddMapping(completed.c_str()) >= 0) {
+                SDL_free(mapping);
+                mapping = SDL_GameControllerMapping(controller);
+            }
             const char* name = SDL_GameControllerName(controller);
             say("Controller " + std::to_string(slot + 1) + ": " + (mapping ? mapping : name ? name : "unnamed"));
             SDL_free(mapping);

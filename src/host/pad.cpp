@@ -61,6 +61,14 @@ Stick read_stick(std::int16_t x, std::int16_t y, const StickResponse& response) 
     return stick;
 }
 
+std::string with_right_stick(const std::string& mapping, int axes) {
+    const auto has = [&mapping](const char* text) { return mapping.find(text) != std::string::npos; };
+    if (axes != 4 || !has(",leftx:a0,") || !has(",lefty:a1,") || has(",rightx:") || has(",righty:")) return {};
+    for (const char* used : {":a2", ":+a2", ":-a2", ":a3", ":+a3", ":-a3"})
+        if (has(used)) return {};
+    return mapping + (mapping.back() == ',' ? "" : ",") + "rightx:a2,righty:a3,";
+}
+
 std::int8_t stick_value(float value, int range) {
     return std::int8_t(std::clamp(std::lround(value * float(range)), -128l, 127l));
 }

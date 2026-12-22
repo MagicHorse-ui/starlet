@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace starlet::host {
 
@@ -68,6 +69,9 @@ struct Stick {
     float x = 0, y = 0;
 };
 Stick read_stick(std::int16_t x, std::int16_t y, const StickResponse& response);
+// An SDL mapping that leaves out the right stick of a pad with four axes, with it added on the
+// last two; empty when the mapping needs nothing or other inputs use those axes.
+std::string with_right_stick(const std::string& mapping, int axes);
 // The console's signed value: x * range rounded half away from zero.
 std::int8_t stick_value(float value, int range);
 
