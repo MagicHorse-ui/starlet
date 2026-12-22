@@ -67,8 +67,8 @@ Decoder::Decoder(MemoryReader& memory, CommandSink& sink, Limits limits, EfbLayo
         // TLUT loads, texture-cache invalidation and the mask need apply_bp.
         const bool special = a == 0x65 || a == 0x66 || a == 0xfe;
         const bool stream = !limits_.host_opcodes.test(0x61);
-        plain_bp_[a] = stream && !limits_.filtered_bp.test(a) && !limits_.dropped_bp.test(a) && !special;
-        dropped_bp_[a] = stream && limits_.dropped_bp.test(a);
+        if (stream && limits_.dropped_bp.test(a)) fast_bp_[a] = FastBp::dropped;
+        else if (stream && !limits_.filtered_bp.test(a) && !special) fast_bp_[a] = notify_bp_[a] ? FastBp::observed : FastBp::plain;
         plain_cp_[a] = !limits_.host_opcodes.test(0x08) && supported_cp(static_cast<std::uint8_t>(a));
     }
 }
@@ -207,39 +207,42 @@ Decoder::Fast Decoder::fast_command(const std::uint8_t* p, std::size_t remaining
     const bool stream = depth == 0;
     const bool room = budget.commands < limits_.max_commands && (!stream || limits_.max_expanded_bytes - budget.bytes >= 6);
     const auto charge = [&](std::size_t size) { ++budget.commands; if (stream) budget.bytes += size; };
-    if (p[0] == 0x61 && room && remaining >= 5 && dropped_bp_[p[1]]) {
-        ++counts_.fast_bp;
-        charge(5);
-        consumed = 5;
-        return Fast::applied;
-    }
-    if (p[0] == 0x61 && room && remaining >= 5 && plain_bp_[p[1]] && state_.bp_mask_ == 0xffffff) {
-        consumed = 0;
+    if (p[0] == 0x61 && room && remaining >= 5 && fast_bp_[p[1]] != FastBp::none && state_.bp_mask_ == 0xffffff) {
+        std::size_t most = std::min(remaining / 5, limits_.max_commands - budget.commands);
+        if (stream) most = std::min(most, (limits_.max_expanded_bytes - budget.bytes) / 5);
+        std::size_t run = 0;
+        std::uint64_t changes = 0, state_changes = 0;
+        std::uint8_t address = 0;
+        std::uint32_t value = 0;
+        FastBp kind;
         do {
-            const auto* command = p + consumed;
-            const auto address = command[1];
-            const auto value = std::uint32_t{command[2]} << 16 | std::uint32_t{command[3]} << 8 | command[4];
-            charge(5);
-            ++counts_.fast_bp;
+            const auto word = be32(p + run * 5 + 1);
+            address = static_cast<std::uint8_t>(word >> 24);
+            value = word & 0xffffff;
+            kind = fast_bp_[address];
+            ++run;
+            if (kind == FastBp::dropped) continue;
             const bool tev = address >= 0xe0 && address <= 0xe7;
-            if (tev) state_.tev_registers_[(value >> 23) & 1][address - 0xe0] = value & 0x7fffff;
+            if (tev) state_.tev_registers_[value >> 23][address - 0xe0] = value & 0x7fffff;
             if (state_.bp_[address] != value) {
                 state_.bp_[address] = value;
                 state_.mark_bp(address);
-                ++state_.revision_;
-                ++state_.bp_revision_;
-                if (!tev || (value & 0x800000)) ++state_.bp_state_revision_;
+                ++changes;
+                if (!tev || (value & 0x800000)) ++state_changes;
             }
-            if (notify_bp_[address] && !sink_.bp_write(state_, address, value)) {
-                fail(Error::sink_rejected, "GX sink rejected BP operation");
-                return Fast::failed;
-            }
-            if (!status_) return Fast::failed;
-            consumed += 5;
-        } while (remaining - consumed >= 5 && p[consumed] == 0x61 && plain_bp_[p[consumed + 1]] &&
-                 state_.bp_mask_ == 0xffffff && budget.commands < limits_.max_commands &&
-                 (!stream || limits_.max_expanded_bytes - budget.bytes >= 5));
-        return Fast::applied;
+        } while (kind != FastBp::observed && run < most && p[run * 5] == 0x61 && fast_bp_[p[run * 5 + 1]] != FastBp::none);
+        counts_.fast_bp += run;
+        budget.commands += run;
+        if (stream) budget.bytes += run * 5;
+        state_.revision_ += changes;
+        state_.bp_revision_ += changes;
+        state_.bp_state_revision_ += state_changes;
+        consumed = run * 5;
+        if (kind == FastBp::observed && !sink_.bp_write(state_, address, value)) {
+            fail(Error::sink_rejected, "GX sink rejected BP operation");
+            return Fast::failed;
+        }
+        return status_ ? Fast::applied : Fast::failed;
     }
     if (p[0] == 0 && fast_nop_) {
         std::size_t run = 1;

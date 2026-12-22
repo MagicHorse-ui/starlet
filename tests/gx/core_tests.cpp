@@ -669,6 +669,52 @@ void list_fast_path_matches_general_path() {
     require(b.bp(0x30) == 0x123456 && b.tev_register(true, 2) == 0x000102 && b.tev_register(false, 2) == 0x000304, "the list was applied");
 }
 
+void bp_runs_match_general_path() {
+    struct Recorder final : Sink {
+        std::vector<std::array<std::uint64_t, 5>> writes;
+        bool observes_bp(std::uint8_t address) const override { return address == 0x45 || address == 0x52; }
+        bool bp_write(const State& s, std::uint8_t address, std::uint32_t value) override {
+            writes.push_back({address, value, s.revision(), s.bp_revision(), s.bp_state_revision()});
+            return true;
+        }
+    };
+    constexpr std::uint8_t addresses[] = {0x00, 0x17, 0x45, 0x52, 0xc0, 0xc1, 0xe0, 0xe1, 0xe7, 0xfe};
+    Limits limits;
+    limits.dropped_bp.set(0x17);
+    Memory general_memory, run_memory; Recorder general_sink, run_sink;
+    Decoder general(general_memory, general_sink), runs(run_memory, run_sink, limits);
+    std::uint32_t random = 13579;
+    std::uint8_t previous = 0;
+    const auto next = [&] { random = random * 1664525u + 1013904223u; return random >> 8; };
+    for (unsigned trial = 0; trial < 500; ++trial) {
+        std::vector<std::uint8_t> bytes, kept;
+        for (unsigned count = 1 + next() % 40; count; --count) {
+            auto address = addresses[next() % sizeof addresses];
+            if (previous == 0xfe) address = 0xc0;  // A masked TEV bank switch is unsupported.
+            if (address == 0xfe && next() % 4) address = 0xc1;
+            const auto value = (next() & 0x800003u) | (address == 0xfe ? 0xffu : 0u);
+            const std::uint8_t command[] = {0x61, address, static_cast<std::uint8_t>(value >> 16), 0, static_cast<std::uint8_t>(value)};
+            bytes.insert(bytes.end(), command, command + 5);
+            if (address != 0x17) kept.insert(kept.end(), command, command + 5);
+            previous = address;
+        }
+        ok(general.inject({kept.data(), kept.size()}));
+        ok(runs.feed({bytes.data(), bytes.size()}));
+        const auto& a = general.state();
+        const auto& b = runs.state();
+        bool same = a.revision() == b.revision() && a.bp_revision() == b.bp_revision() && a.bp_state_revision() == b.bp_state_revision();
+        for (unsigned r = 0; r < 256; ++r) same = same && a.bp(std::uint8_t(r)) == b.bp(std::uint8_t(r));
+        for (bool konst : {false, true}) for (std::uint8_t h = 0; h < 8; ++h) same = same && a.tev_register(konst, h) == b.tev_register(konst, h);
+        require(same && b.bp(0x17) == 0, "a run of BP writes leaves the state and revisions of single writes");
+    }
+    require(general_sink.writes == run_sink.writes && !run_sink.writes.empty(), "observed writes see the state of the writes before them");
+    limits.max_commands = 3;
+    Decoder limited(run_memory, run_sink, limits);
+    const std::uint8_t four[] = {0x61,0xc0,0,0,1, 0x61,0xc1,0,0,2, 0x61,0xc2,0,0,3, 0x61,0xc3,0,0,4};
+    require(limited.feed({four, sizeof four}).error == Error::work_limit && limited.state().bp(0xc2) == 3 && limited.state().bp(0xc3) == 0,
+            "a run stops at the command limit");
+}
+
 void selective_bp_notifications() {
     struct Selected : Sink {
         bool observes_bp(std::uint8_t address) const override { return address == 0x45 || address == 0x52; }
@@ -880,7 +926,7 @@ int main() {
         bp_mask_and_order(); tev_register_banks(); texgen_fields(); layouts_and_streaming(); layout_revision_ignores_arrays(); indexed_xf_and_bounds(); indexed_xf_reader_hook();
         palettes_snapshot_and_reload(); host_palette_loads(); lists_mutation_and_shared_state(); rejected_inputs_and_limits(); failed_memory_is_not_applied(); immutable_list_during_execution();
         callback_reentry_is_rejected(); processing_exceptions_latch(); merged_primitives(); every_split_boundary();
-        host_commands_and_filtered_bp(); tev_banks_in_fed_writes(); list_fast_path_matches_general_path(); selective_bp_notifications(); sdk_state_write_cache(); indexed_list_state_footprint(); xf_numeric_transfers();
+        host_commands_and_filtered_bp(); tev_banks_in_fed_writes(); list_fast_path_matches_general_path(); bp_runs_match_general_path(); selective_bp_notifications(); sdk_state_write_cache(); indexed_list_state_footprint(); xf_numeric_transfers();
         recovery_keeps_state();
         std::cout << "GX core: 21 test groups passed\n";
         return EXIT_SUCCESS;

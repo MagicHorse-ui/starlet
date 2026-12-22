@@ -241,7 +241,9 @@ private:
     enum class Fast { none, applied, failed };
     Fast fast_command(const std::uint8_t* p, std::size_t remaining, unsigned depth, Budget& budget, std::size_t& consumed);
     bool fast_nop_ = false, fast_xf_ = false;
-    std::bitset<256> plain_bp_, dropped_bp_, plain_cp_, notify_bp_;
+    enum class FastBp : std::uint8_t { none, plain, observed, dropped };
+    std::array<FastBp, 256> fast_bp_{};
+    std::bitset<256> plain_cp_, notify_bp_;
     Budget* budget_ = nullptr; // The running feed's budget, which injected commands share.
     Counts counts_;
 };
