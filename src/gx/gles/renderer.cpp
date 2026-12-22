@@ -2657,9 +2657,11 @@ void GlesRenderer::Impl::submit(const DrawPacket& packet,const GlesDrawPipeline&
             glUniform1ui(program.z_bias.location, packet.tev->uniforms.z_texture_bias);
         for (unsigned i = 0; i < 16; ++i) if (program.scales[i].update(p.coordinate_scale[i]))
             glUniform2f(program.scales[i].location, p.coordinate_scale[i][0], p.coordinate_scale[i][1]);
-        if (packet.indirect->lookup_mask) {
+        if (indirect_coordinates(*packet.indirect)) {
             for (unsigned i = 0; i < 16; ++i) if (program.image_sizes[i].update(p.image_size[i]))
                 glUniform2f(program.image_sizes[i].location,p.image_size[i][0],p.image_size[i][1]);
+        }
+        if (packet.indirect->lookup_mask) {
             for (unsigned i = 0; i < 4; ++i) {
                 const auto& scale = p.indirect_scale[i];
                 if (program.indirect_scales[i].update(scale))

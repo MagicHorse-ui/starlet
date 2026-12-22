@@ -1926,6 +1926,24 @@ void shared_state_snapshots() {
           "retained state copies are bounded by shared groups and compact draw values");
     renderer.wait_until_idle();
 }
+void wrapped_coordinates() {
+    for (auto shading : {DirectShading::exact, DirectShading::fast}) {
+        GlesLimits limits; limits.direct.shading = shading;
+        GlesRenderer renderer(limits); Fixture f;
+        f.bp(0x10, 1u << 13); // Wrap S, without a matrix or an indirect lookup.
+        fake::track_uniforms = true;
+        renderer.draw_direct(f.decoder.state(), f.command(), f.memory);
+        renderer.wait_until_idle();
+        const auto location = fake::uniform_locations.at({fake::current_program, "uGxImageSize[0]"});
+        check(fake::uniform_values[location][0] == 8 && fake::uniform_values[location][1] == 4,
+              "coordinate wrapping reads the image size without an indirect lookup");
+        f.bp(0x8b, 0x100c03);
+        renderer.draw_direct(f.decoder.state(), f.command(), f.memory);
+        renderer.wait_until_idle();
+        check(fake::uniform_values[location][0] == 4, "a resized wrapped image updates its uniform");
+        fake::track_uniforms = false;
+    }
+}
 void unread_indirect_matrices() {
     GlesRenderer renderer; Fixture f; const auto draw = f.command();
     renderer.draw_direct(f.decoder.state(), draw, f.memory);
@@ -3340,7 +3358,7 @@ int main() {
         split_stream_geometry();
         large_split_stream_indices();
         shared_state_snapshots();
-        unread_indirect_matrices();
+        wrapped_coordinates(); unread_indirect_matrices();
         unchanged_registers_keep_the_state();
         state_equality_ignores_padding();
         direct_full_matrix_block();

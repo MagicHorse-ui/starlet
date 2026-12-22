@@ -3452,9 +3452,11 @@ struct GlesDirect::Impl {
         }
         if (changes & coordinate_scales) for (unsigned i = 0; i < 16; ++i) if (p.scales[i].update(s.coordinate_scale[i]))
             glUniform2f(p.scales[i].location, s.coordinate_scale[i][0], s.coordinate_scale[i][1]);
-        if ((changes & indirect) && p.plan->indirect.lookup_mask) {
+        if ((changes & indirect) && indirect_coordinates(p.plan->indirect)) {
             for (unsigned i = 0; i < 16; ++i) if (p.image_sizes[i].update(s.image_size[i]))
                 glUniform2f(p.image_sizes[i].location, s.image_size[i][0], s.image_size[i][1]);
+        }
+        if ((changes & indirect) && p.plan->indirect.lookup_mask) {
             for (unsigned i = 0; i < 4; ++i) if (p.indirect_scales[i].update(s.indirect_scale[i]))
                 glUniform4f(p.indirect_scales[i].location, s.indirect_scale[i][0], s.indirect_scale[i][1], s.indirect_scale[i][2], s.indirect_scale[i][3]);
             for (unsigned i = 0; i < 6; ++i) if (p.indirect_rows[i].update(s.indirect_rows[i]))
@@ -3476,9 +3478,11 @@ struct GlesDirect::Impl {
         if (p.plan->z_texture.op && p.z_bias.update({{s.tev.z_texture_bias}})) glUniform1ui(p.z_bias.location, s.tev.z_texture_bias);
         for (unsigned i = 0; i < 16; ++i) if (p.scales[i].update(s.coordinate_scale[i]))
             glUniform2f(p.scales[i].location, s.coordinate_scale[i][0], s.coordinate_scale[i][1]);
-        if (p.plan->indirect.lookup_mask) {
+        if (indirect_coordinates(p.plan->indirect)) {
             for (unsigned i = 0; i < 16; ++i) if (p.image_sizes[i].update(s.image_size[i]))
                 glUniform2f(p.image_sizes[i].location, s.image_size[i][0], s.image_size[i][1]);
+        }
+        if (p.plan->indirect.lookup_mask) {
             for (unsigned i = 0; i < 4; ++i) if (p.indirect_scales[i].update(s.indirect_scale[i]))
                 glUniform4f(p.indirect_scales[i].location, s.indirect_scale[i][0], s.indirect_scale[i][1], s.indirect_scale[i][2], s.indirect_scale[i][3]);
             for (unsigned i = 0; i < 6; ++i) if (p.indirect_rows[i].update(s.indirect_rows[i]))
