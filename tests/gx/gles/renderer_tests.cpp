@@ -3022,10 +3022,17 @@ void direct_geometry_cache() {
     draw_all();
     const auto misses = renderer.stats().direct.geometry_misses, hits = renderer.stats().direct.geometry_hits;
     check(misses == 72, "repeated sourceless variants are cached");
+    const auto loose_draws = fake::draws;
+    draw_all();
+    const auto drawn = fake::draws - loose_draws;
+    const auto each = fake::submitted_index_count;
     renderer.present(640, 480); renderer.present(640, 480);
+    const auto packed_draws = fake::draws;
     draw_all();
     s = renderer.stats().direct;
-    check(s.geometry_misses == misses && s.geometry_hits == hits + 70, "packed geometry keeps hitting after an arena move");
+    check(s.geometry_misses == misses && s.geometry_hits == hits + 140, "packed geometry keeps hitting after an arena move");
+    check(drawn == 70 && fake::draws - packed_draws == 1 && fake::submitted_index_count == 70 * each,
+          "equal-state draws of meshes packed together become one draw");
 }
 // Resident draws of one geometry that change only their position matrix become one
 // instanced draw whose per-instance rows are each draw's own matrix, bit for bit.

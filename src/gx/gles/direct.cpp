@@ -314,6 +314,7 @@ struct GlesDirect::Impl {
         std::int32_t arena = -1, base_vertex = 0;
         std::uint32_t vertex_count = 0, index_count = 0;
         std::uint32_t index_offset = 0, payload = 0;
+        std::uint32_t vertex_base = 0; // The entry's first vertex, counted from base_vertex; its packed indices include it.
         StreamFormat format;
         bool short_indices = false;
         // Compared in full every frame once a source changed without a reported write.
@@ -343,7 +344,8 @@ struct GlesDirect::Impl {
     // buffer that submitted draws use makes them copy it whole. New geometry gets
     // its own buffer; settled entries are packed into a fresh exact-size arena.
     // Packed entries share one vertex array per arena and stream format and are
-    // addressed by base vertex, keeping the number of driver objects small.
+    // addressed by base vertex, keeping the number of driver objects small. Entries of one
+    // format also share a base vertex and follow each other, so their draws can merge.
     struct Arena { GLuint buffer = 0; std::size_t capacity = 0, live = 0; };
     std::vector<Arena> arenas;
     std::vector<Geometry*> loose;
@@ -447,6 +449,10 @@ struct GlesDirect::Impl {
         bool short_indices = false;
         bool split = false;
         std::uint32_t static_offset = 0, dynamic_offset = 0;
+        bool operator==(const GeometryDraw& o) const {
+            return buffer == o.buffer && format == o.format && base_vertex == o.base_vertex && index_offset == o.index_offset &&
+                   short_indices == o.short_indices && split == o.split && static_offset == o.static_offset && dynamic_offset == o.dynamic_offset;
+        }
     };
     // Mali-G31 r20p0 fetches wrong attributes for some draws whose split vertex bindings start
     // off this boundary.
@@ -2513,16 +2519,28 @@ struct GlesDirect::Impl {
         std::vector<Geometry*> settled;
         for (auto* g : loose) if (g->inserted < frame) settled.push_back(g);
         if (settled.size() < 64 && loose_bytes < (1u << 20)) return;
+        std::stable_sort(settled.begin(), settled.end(), [](const Geometry* a, const Geometry* b) {
+            return std::pair(format_key(a->format), a->short_indices) < std::pair(format_key(b->format), b->short_indices);
+        });
         // Vertices start on a stride multiple so base_vertex addresses them; indices follow.
-        struct Place { std::size_t vertices, indices; };
+        struct Place { std::size_t vertices, indices, chunk; std::uint32_t vertex_base; };
         std::vector<Place> places;
         std::size_t total = 0;
-        for (auto* g : settled) {
-            const std::size_t stride = g->format.stride, vertex_bytes = std::size_t{g->vertex_count} * stride;
-            const auto vertices = (total + stride - 1) / stride * stride;
-            const auto indices = (vertices + vertex_bytes + 3) & ~std::size_t{3};
-            places.push_back({vertices, indices});
-            total = indices + (g->data.size() - g->index_offset);
+        for (std::size_t begin = 0, end = 0; begin < settled.size(); begin = end) {
+            const auto& format = settled[begin]->format;
+            const bool narrow = settled[begin]->short_indices;
+            std::size_t count = 0;
+            for (; end < settled.size() && settled[end]->format == format && settled[end]->short_indices == narrow &&
+                   (end == begin || count + settled[end]->vertex_count <= (narrow ? 65535u : 0x7fffffffu)); ++end)
+                count += settled[end]->vertex_count;
+            const std::size_t stride = format.stride, chunk = (total + stride - 1) / stride * stride;
+            total = (chunk + count * stride + 3) & ~std::size_t{3};
+            std::uint32_t vertex_base = 0;
+            for (auto i = begin; i < end; ++i) {
+                places.push_back({chunk + vertex_base * stride, total, chunk, vertex_base});
+                vertex_base += settled[i]->vertex_count;
+                total += settled[i]->data.size() - settled[i]->index_offset;
+            }
         }
         auto packed = std::make_shared<std::vector<std::uint8_t>>(total, 0);
         std::size_t slot = 0;
@@ -2534,7 +2552,14 @@ struct GlesDirect::Impl {
         for (std::size_t i = 0; i < settled.size(); ++i) {
             const auto* g = settled[i];
             std::memcpy(packed->data() + places[i].vertices, g->data.data(), std::size_t{g->vertex_count} * g->format.stride);
-            std::memcpy(packed->data() + places[i].indices, g->data.data() + g->index_offset, g->data.size() - g->index_offset);
+            const auto rebase = [&](auto index) {
+                for (std::size_t at = 0; at < g->data.size() - g->index_offset; at += sizeof index) {
+                    std::memcpy(&index, g->data.data() + g->index_offset + at, sizeof index);
+                    index = static_cast<decltype(index)>(index + places[i].vertex_base);
+                    std::memcpy(packed->data() + places[i].indices + at, &index, sizeof index);
+                }
+            };
+            if (g->short_indices) rebase(std::uint16_t{}); else rebase(std::uint32_t{});
         }
         pending.push_back([buffer = a.buffer, packed] {
             sync_stats::Task timed("seg: geometry arena data");
@@ -2546,7 +2571,8 @@ struct GlesDirect::Impl {
             auto* g = settled[i];
             retire_buffer(g->buffer);
             g->buffer = a.buffer; g->arena = static_cast<std::int32_t>(slot);
-            g->base_vertex = static_cast<std::int32_t>(places[i].vertices / g->format.stride);
+            g->base_vertex = static_cast<std::int32_t>(places[i].chunk / g->format.stride);
+            g->vertex_base = places[i].vertex_base;
             g->index_offset = static_cast<std::uint32_t>(places[i].indices);
             a.live += g->payload; loose_bytes -= g->payload;
             stats.geometry_bytes -= g->data.size(); g->bytes -= g->data.size();
@@ -3188,7 +3214,8 @@ struct GlesDirect::Impl {
         // A matrix change alone on resident geometry: an instance of the previous draw.
         if (!uniform_current && cached && cached->clusters.empty()) {
             const GeometryDraw resident{cached->buffer, cached->format, cached->base_vertex, cached->index_offset, cached->short_indices};
-            if (join_instances(p, state, draw, resident, cached->index_count, 0, cached->vertex_count - 1, latches, blocks)) {
+            if (join_instances(p, state, draw, resident, cached->index_count, cached->vertex_base,
+                               cached->vertex_base + cached->vertex_count - 1, latches, blocks)) {
                 last_uniform.valid = false;
                 return check_segment();
             }
@@ -3232,6 +3259,22 @@ struct GlesDirect::Impl {
             auto push = [&](std::uint32_t first, std::uint32_t count, std::uint32_t low, std::uint32_t high) {
                 auto part = resident;
                 part.index_offset += first * (g->short_indices ? 2 : 4);
+                low += g->vertex_base; high += g->vertex_base;
+                const auto follows = [&](const Record& last) {
+                    auto next = last.geometry;
+                    next.index_offset += last.count * (g->short_indices ? 2 : 4);
+                    return next == part;
+                };
+                if (!records.empty()) {
+                    auto& last = records.back();
+                    if (last.resident && !last.instances && last.program == &p && last.state == last_state.index && last.blocks == blocks &&
+                        last.latches == latches && last.textures == last_textures.textures && last.samplers == last_textures.samplers &&
+                        follows(last) && raster_states[states[last.state].raster].raster.alpha_factors != 2) {
+                        last.count += count;
+                        last.low = std::min(last.low, low); last.high = std::max(last.high, high);
+                        return;
+                    }
+                }
                 records.push_back({&p, true, part, last_state.index, blocks, 0, 0, count, low, high,
                                    last_textures.textures, last_textures.samplers, latches});
             };
