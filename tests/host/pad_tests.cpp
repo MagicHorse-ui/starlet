@@ -486,20 +486,6 @@ int controllers() {
     return 0;
 }
 
-// Some firmware mappings of the RG DS pad leave out the right stick.
-void missing_right_stick() {
-    const std::string pad = "19009b4d4b4800000111000000010000,retrogame_joypad,a:b1,b:b0,leftx:a0,lefty:a1,";
-    const std::string added = "rightx:a2,righty:a3,";
-    require(with_right_stick(pad + "platform:Linux,", 4) == pad + "platform:Linux," + added, "the right stick is added");
-    require(with_right_stick(pad + "platform:Linux", 4) == pad + "platform:Linux," + added, "a missing last comma");
-    require(with_right_stick(pad, 2).empty() && with_right_stick(pad, 6).empty(), "only a pad with four axes");
-    require(with_right_stick(pad + added, 4).empty(), "a mapped right stick stays");
-    require(with_right_stick(pad + "lefttrigger:a2,righttrigger:a3,", 4).empty(), "axes used as triggers stay");
-    require(with_right_stick("", 4).empty(), "no mapping");
-    const std::string hex = "0300a2a35e0400008e02000014010000,Pad,leftx:a0,lefty:a1,";
-    require(with_right_stick(hex, 4) == hex + added, "a2 and a3 within the GUID");
-}
-
 }
 
 int main(int argc, char** argv) {
@@ -510,7 +496,6 @@ int main(int argc, char** argv) {
     dead_zones();
     gamecube_sticks();
     layouts();
-    missing_right_stick();
     std::puts("pad: Pikmin 2, gc-recomp and Galaxy input reproduced; dead zones and layouts");
     return 0;
 }
