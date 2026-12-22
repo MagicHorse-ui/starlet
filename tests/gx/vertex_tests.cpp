@@ -567,6 +567,24 @@ void latched_normal_capture() {
     require(lazy.latch == eager.latch && lazy.components == eager.components,
             "a disabled last vertex and a narrower capture latch like the eager path");
     require(lazy.latch[0] == 7 && lazy.latch[3] == 4 && lazy.components == 9, "disabled vertices do not latch");
+    {
+        const PrimitiveRun runs[] = {{0x90, 3, 0}, {0x90, 3, 42}};
+        std::vector<std::uint8_t> merged(39);
+        merged.insert(merged.end(), {0x90, 0, 3});
+        for (unsigned i = 0; i < 3; ++i) {
+            merged.push_back(0);
+            for (float c : {1.f, 2.f, 3.f}) be_float(merged, c);
+        }
+        Draw d; d.primitive = 0x90; d.vertex_count = 3; d.runs = runs; d.run_count = 2;
+        std::string error; require(f.decoder.state().vertex_layout(0, d.layout, error), error.c_str());
+        d.vertices = {merged.data(), merged.size()};
+        std::array<float, 9> latch{};
+        require(latest_normal(f.decoder.state(), d, f.memory, latch) == 3 && latch[2] == 3.f,
+                "merged normal skips the next primitive header");
+        merged[42] = merged[55] = merged[68] = 255;
+        require(latest_normal(f.decoder.state(), d, f.memory, latch) == 3 && latch[2] == 0.f,
+                "disabled final run falls back to the previous run");
+    }
     // Indexed normals read their array when drawn, not when the latch is consumed.
     f.configure(1u << 9 | 2u << 11, 0, 1 | (4u << 1) | (3u << 10));
     f.array(1, 0x3000, 6, {0x20, 0, 0, 0, 0, 0, 0x10, 0, 0x20, 0, 0x30, 0});

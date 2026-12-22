@@ -291,15 +291,33 @@ VertexCache::VertexCache(VertexCacheLimits limits):impl_(std::make_unique<Impl>(
 VertexCache::~VertexCache() = default;
 VertexCacheStats VertexCache::stats() const { return impl_->stats; }
 
+namespace {
+// The normal of the last vertex with a valid position. Primitive headers separate the runs of a merged draw.
+const std::uint8_t* last_normal(const Draw& draw) {
+    const auto& layout = draw.layout;
+    if (!layout.stride || !draw.vertices.data) return nullptr;
+    const PrimitiveRun single{draw.primitive, draw.vertex_count, 0};
+    const auto* runs = draw.merged() ? draw.runs : &single;
+    for (std::size_t r = draw.merged() ? draw.run_count : 1; r-- > 0;) {
+        const auto offset = runs[r].offset;
+        if (offset > draw.vertices.size) continue;
+        const auto held = (draw.vertices.size - offset) / layout.stride;
+        for (std::size_t i = std::min<std::size_t>(runs[r].vertex_count, held); i-- > 0;) {
+            const auto* cursor = draw.vertices.data + offset + i * layout.stride;
+            for (bool present : layout.matrix_indices) cursor += present ? 1 : 0;
+            if (indexed(layout.position) &&
+                index(layout.position, cursor) == (layout.position.mode == AttributeMode::index8 ? 255 : 65535)) continue;
+            return cursor + layout.position.fifo_bytes;
+        }
+    }
+    return nullptr;
+}
+}
+
 unsigned capture_normal(const State& state, const Draw& draw, MemoryReader& memory, LatchedNormal& latch) {
     const auto& layout = draw.layout;
-    if (layout.normal.mode == AttributeMode::none || !layout.stride || !draw.vertices.data) return 0;
-    for (std::size_t i = draw.vertices.size / layout.stride; i-- > 0;) {
-        const auto* cursor = draw.vertices.data + i * layout.stride;
-        for (bool present : layout.matrix_indices) cursor += present ? 1 : 0;
-        if (indexed(layout.position) &&
-            index(layout.position, cursor) == (layout.position.mode == AttributeMode::index8 ? 255 : 65535)) continue;
-        cursor += layout.position.fifo_bytes;
+    if (layout.normal.mode == AttributeMode::none) return 0;
+    if (const auto* cursor = last_normal(draw)) {
         const auto& a = layout.normal;
         LatchedNormal read;
         read.attribute = a;
