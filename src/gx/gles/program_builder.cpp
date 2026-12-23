@@ -94,6 +94,8 @@ std::uint64_t source_key(const std::string& vertex, const std::string& fragment)
         for (unsigned char ch : *text) { h ^= ch; h *= 1099511628211ull; }
     return h ^ (vertex.size() << 32);
 }
+// The card serves waiting requests together, so several readers wait less behind the game's disc reads.
+constexpr unsigned read_threads = 4;
 void lower_priority() {
 #ifdef __linux__
     setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
@@ -110,7 +112,13 @@ GlesProgramBuilder::GlesProgramBuilder(GlesProgramCache& cache, std::vector<std:
         if (!context->create()) break;
         contexts_.push_back(std::move(context));
     }
+    if (contexts_.empty()) return;
+    // The renderer needs its own few first, and the lists name only some of them.
+    if (internal_.cache)
+        for (const auto key : internal_.cache->keys()) reads_.emplace_back(internal_.cache, key);
+    reading_ = read_threads;
     for (unsigned i = 0; i < contexts_.size(); ++i) threads_.emplace_back([this, i] { work(i); });
+    for (unsigned i = 0; i < read_threads; ++i) readers_.emplace_back([this] { read_ahead(); });
 }
 
 GlesProgramBuilder::~GlesProgramBuilder() {
@@ -120,6 +128,7 @@ GlesProgramBuilder::~GlesProgramBuilder() {
     }
     wake_.notify_all();
     for (auto& thread : threads_) thread.join();
+    for (auto& reader : readers_) reader.join();
 }
 
 void GlesProgramBuilder::background() {
@@ -208,6 +217,37 @@ bool GlesProgramBuilder::serve_request() {
     return true;
 }
 
+void GlesProgramBuilder::queue_read(std::uint64_t key) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        reads_.emplace_back(&cache_, key);
+    }
+    wake_.notify_all();
+}
+
+void GlesProgramBuilder::read_ahead() {
+    bool lowered = false;
+    for (;;) {
+        std::pair<GlesProgramCache*, std::uint64_t> next;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            wake_.wait(lock, [this] { return stop_ || planned_ || !reads_.empty(); });
+            if (stop_ || reads_.empty()) break;
+            next = reads_.front();
+            reads_.pop_front();
+        }
+        if (background_ && !lowered) {
+            lower_priority();
+            lowered = true;
+        }
+        read_ += next.first->read_ahead(next.second);
+    }
+    if (--reading_ || !read_) return;
+    std::printf("Shader cache: %zu read ahead, %.1f MB, %.1f s\n", read_.load(), cache_.kept_bytes() / 1e6,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count());
+    std::fflush(stdout);
+}
+
 // Worker 0: the listed programs whose sources the cache lacks, planned again when built.
 void GlesProgramBuilder::plan() {
     std::set<std::vector<std::uint32_t>> seen;
@@ -248,8 +288,10 @@ void GlesProgramBuilder::plan() {
                     continue;
                 }
                 const auto& p = *planned.program;
-                if (sources.insert(source_key(p.vertex, p.fragment)).second && !cache_.contains(p.vertex, p.fragment))
-                    todo_.push_back({std::move(words), batched, instanced, false, options});
+                const auto key = cache_.key(p.vertex, p.fragment);
+                if (!sources.insert(key).second) continue;
+                if (cache_.contains(key)) queue_read(key);
+                else todo_.push_back({std::move(words), batched, instanced, false, options});
             } catch (const std::exception&) {
                 ++rejected_;
             }
@@ -263,7 +305,8 @@ void GlesProgramBuilder::work(unsigned index) {
     if (index == 0) {
         if (current) plan();
         if (current && todo_.empty() && !lists_.empty()) {
-            std::printf("Shader prebuild: %zu listed, all cached\n", listed_.load());
+            std::printf("Shader prebuild: %zu listed, all cached (%.1f s)\n", listed_.load(),
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count());
             std::fflush(stdout);
         }
         {

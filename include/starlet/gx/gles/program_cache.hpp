@@ -3,7 +3,12 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace starlet::gx {
 
@@ -21,6 +26,8 @@ public:
     // Above max_entries, the least recently written entries are removed.
     explicit GlesProgramCache(std::string directory);
     static constexpr std::size_t max_entries = 4096;
+    // Binaries kept in memory; programs beyond it are read from their files.
+    static constexpr std::size_t max_kept_bytes = std::size_t(48) << 20;
     GlesProgramCache(const GlesProgramCache&) = delete;
     GlesProgramCache& operator=(const GlesProgramCache&) = delete;
     bool enabled() const { return enabled_; }
@@ -32,12 +39,31 @@ public:
     void store(unsigned program, const std::string& vertex, const std::string& fragment);
     // Whether an entry for these sources exists; it may still be rejected on load.
     bool contains(const std::string& vertex, const std::string& fragment) const;
+    std::uint64_t key(const std::string& vertex, const std::string& fragment) const;
+    bool contains(std::uint64_t key) const;
+    std::vector<std::uint64_t> keys() const; // Of all entries, those of other drivers too.
+    // Reads an entry into memory, so that load() needs no file. Any thread, no context needed.
+    bool read_ahead(std::uint64_t key);
+    std::size_t kept_bytes() const;
     GlesProgramCacheStats stats() const;
 
 private:
-    std::string path(const std::string& vertex, const std::string& fragment) const;
+    struct Binary {
+        std::uint64_t check = 0; // A second hash of the sources, against key collisions.
+        std::uint32_t format = 0;
+        std::vector<unsigned char> bytes;
+    };
+    std::string path(std::uint64_t key) const;
+    std::shared_ptr<const Binary> kept(std::uint64_t key) const;
+    std::shared_ptr<const Binary> read(std::uint64_t key);
+    void keep(std::uint64_t key, std::shared_ptr<const Binary>);
+    void reject(std::uint64_t key);
     std::string directory_, identity_;
     bool enabled_ = false;
+    mutable std::mutex mutex_;
+    std::unordered_set<std::uint64_t> entries_; // The files in directory_.
+    std::unordered_map<std::uint64_t, std::shared_ptr<const Binary>> kept_;
+    std::size_t kept_bytes_ = 0;
     std::atomic<std::uint64_t> hits_{0}, misses_{0}, rejected_{0}, stored_{0}, store_failures_{0};
 };
 

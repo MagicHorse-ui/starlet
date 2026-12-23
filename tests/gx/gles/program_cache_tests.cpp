@@ -75,6 +75,73 @@ void stores_and_loads(const std::string& directory) {
     check(s.hits == 1 && s.misses == 2 && s.rejected == 0, "hit and miss counts");
 }
 
+void overwrite_all(const std::string& directory) {
+    for (const auto& name : entries(directory)) if (auto* file = std::fopen(name.c_str(), "wb")) std::fclose(file);
+}
+
+void keeps_binaries_in_memory(const std::string& directory) {
+    reset();
+    {
+        GlesProgramCache cache(directory);
+        cache.store(7, "vs", "fs");
+        overwrite_all(directory);
+        check(cache.load("vs", "fs") && fake::loaded_binary == fake::program_binary, "a stored binary is loaded without its file");
+        check(cache.kept_bytes() == fake::program_binary.size(), "only the binary is kept, not the sources");
+    }
+    clear(directory);
+    { GlesProgramCache cache(directory); cache.store(7, "vs", "fs"); }
+    GlesProgramCache cache(directory);
+    const auto key = cache.key("vs", "fs");
+    check(cache.contains(key) && !cache.contains(cache.key("vs", "fs2")), "entries known from the directory listing");
+    check(!cache.read_ahead(cache.key("vs", "fs2")), "nothing to read for an unknown program");
+    check(cache.kept_bytes() == 0 && cache.read_ahead(key) && cache.read_ahead(key), "entry read ahead");
+    check(cache.kept_bytes() == fake::program_binary.size(), "read once");
+    overwrite_all(directory);
+    fake::loaded_binary.clear();
+    const auto read_ms = starlet::gx::program_work().read_ms;
+    check(cache.load("vs", "fs") && cache.load("vs", "fs") && fake::loaded_binary == fake::program_binary,
+          "a program read ahead is loaded, and loaded again, without its file");
+    check(starlet::gx::program_work().read_ms == read_ms, "no file time on the loading thread");
+}
+
+void rejects_corrupt_read_ahead(const std::string& directory) {
+    reset();
+    { GlesProgramCache cache(directory); cache.store(3, "c", "d"); }
+    overwrite_all(directory);
+    {
+        GlesProgramCache cache(directory);
+        check(!cache.read_ahead(cache.key("c", "d")) && !cache.contains("c", "d") && entries(directory).empty(),
+              "an entry a power cut left empty is deleted");
+        cache.store(3, "c", "d");
+    }
+    for (const auto& name : entries(directory)) if (auto* file = std::fopen(name.c_str(), "r+b")) {
+        std::fseek(file, -10, SEEK_END);
+        std::fputc(0x5a, file);
+        std::fclose(file);
+    }
+    GlesProgramCache cache(directory);
+    check(!cache.read_ahead(cache.key("c", "d")) && cache.stats().rejected == 1, "corrupt entry rejected when read ahead");
+    check(!cache.contains("c", "d") && entries(directory).empty(), "and deleted, so that it is built again");
+}
+
+void refused_binary_is_forgotten(const std::string& directory) {
+    reset();
+    GlesProgramCache cache(directory);
+    cache.store(3, "a", "b");
+    fake::binary_links = GL_FALSE;
+    check(!cache.load("a", "b") && cache.kept_bytes() == 0 && !cache.contains("a", "b"), "refused binary leaves memory and disk");
+}
+
+void bounds_kept_memory(const std::string& directory) {
+    reset();
+    fake::program_binary.assign(GlesProgramCache::max_kept_bytes / 2 + 1, 9);
+    GlesProgramCache cache(directory);
+    cache.store(3, "a", "b");
+    cache.store(3, "c", "d");
+    check(cache.kept_bytes() == fake::program_binary.size(), "binaries beyond the limit are not kept");
+    check(cache.load("c", "d") && fake::loaded_binary == fake::program_binary, "and load from their files");
+}
+
 void rejects_driver_refusal(const std::string& directory) {
     reset();
     { GlesProgramCache cache(directory); cache.store(3, "a", "b"); }
@@ -107,6 +174,9 @@ void keys_on_driver_identity(const std::string& directory) {
     fake::renderer_name = "another driver";
     GlesProgramCache cache(directory);
     check(!cache.load("e", "f") && fake::loaded_binary.empty(), "binary from another driver is not loaded");
+    const auto keys = cache.keys();
+    check(keys.size() == 1 && !cache.read_ahead(keys[0]) && cache.kept_bytes() == 0 && cache.stats().rejected == 0 && entries(directory).size() == 1,
+          "nor read ahead, and its entry stays for that driver");
 }
 
 void removes_stale_temporaries(const std::string& directory) {
@@ -187,7 +257,8 @@ void records_program_lists(const std::string& directory) {
 int main() {
     const auto directory = temporary_directory();
     try {
-        for (auto test : {stores_and_loads, rejects_driver_refusal, rejects_corruption, keys_on_driver_identity,
+        for (auto test : {stores_and_loads, keeps_binaries_in_memory, rejects_corrupt_read_ahead, refused_binary_is_forgotten,
+                          bounds_kept_memory, rejects_driver_refusal, rejects_corruption, keys_on_driver_identity,
                           removes_stale_temporaries, disabled_without_support, trims_oldest_entries,
                           records_program_lists}) {
             clear(directory);

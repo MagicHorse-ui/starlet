@@ -14,6 +14,7 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace starlet::gx {
@@ -81,6 +82,7 @@ private:
 // requests. Until background(), every worker builds at normal priority, for a start-up
 // phase in which nothing else runs: beside a running game, builds stall its GL thread
 // on Mali drivers. After it, request_workers threads continue (see GlesProgramBuilderPolicy).
+// Listed programs the cache has are read into memory in list order by threads of their own.
 // Construct with the renderer's context current; without EGL or a shareable context,
 // running() is false.
 class GlesProgramBuilder {
@@ -106,6 +108,8 @@ private:
     struct Entry { std::vector<std::uint32_t> words; bool batched = false, instanced = false, internal = false; std::uint32_t options = 0; };
     void work(unsigned index);
     void plan();
+    void read_ahead();
+    void queue_read(std::uint64_t key);
     bool serve_request();
     void build(GlesProgramCache&, const std::string& vertex, const std::string& fragment, std::atomic<std::size_t>& count);
     GlesProgramCache& cache_;
@@ -117,12 +121,16 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable wake_;
     ProgramRequests requests_;
+    std::deque<std::pair<GlesProgramCache*, std::uint64_t>> reads_;
     std::vector<Entry> todo_; // Written before planned_, then read only.
     std::atomic<std::size_t> next_{0}, finished_{0};
     std::atomic<bool> stop_{false}, planned_{false}, background_{false};
     std::atomic<std::size_t> listed_{0}, built_{0}, internal_built_{0}, rejected_{0}, failed_{0}, requested_{0};
     std::chrono::steady_clock::time_point start_;
     std::vector<std::thread> threads_;
+    std::vector<std::thread> readers_;
+    std::atomic<std::size_t> read_{0};
+    std::atomic<unsigned> reading_{0};
 };
 
 } // namespace starlet::gx

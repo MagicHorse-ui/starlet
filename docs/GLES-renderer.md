@@ -512,10 +512,14 @@ every consumed array span is unchanged.
 ### Programs: cache, builder and lists
 
 - With `GlesDirectLimits::program_cache` set, linked program binaries are kept on disk (`GlesProgramCache`), one
-  file per program keyed by the driver's vendor, renderer and version strings and the exact GLSL sources, which
-  the file stores and compares byte for byte. A checksum rejects torn writes before the driver sees them; a binary
-  the driver refuses is deleted and the program is compiled again. Entries are written to a temporary name and
-  renamed; above 4096 entries the least recently written are removed down to 3072.
+  file per program named by a hash of the driver's vendor, renderer and version strings and the GLSL sources, which
+  the file stores too. A second hash of the sources guards against collisions, and a checksum rejects torn writes
+  before the driver sees them; a binary the driver refuses is deleted and the program is compiled again. Entries are
+  written to a temporary name and renamed; above 4096 entries the least recently written are removed down to 3072.
+- `GlesProgramBuilder` reads the binaries of the renderer's own programs, then of the listed ones in list order,
+  into memory on four threads. Binaries loaded or stored later stay there too, up to 48 MB; Galaxy's 1,695 take
+  20 MB. A file takes 2 ms from an idle SD card, but 30-170 ms while the game reads its disc: with a second disc
+  reader on muos_35-h, files held up the GL thread for 5 s of Galaxy's first 100 s, and for none with the read-ahead.
 - With fast shading, the words of each linked program are appended to `programs.list` in that directory
   (`ProgramList`). `direct_program_state` rebuilds a State whose words match, so lists stay valid across
   shader-generator changes and devices.
