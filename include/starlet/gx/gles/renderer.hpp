@@ -111,6 +111,12 @@ public:
     // Presentation then calls the swap function there. stop_submission() submits
     // pending draws and joins; the owner must rebind the context afterwards.
     void start_submission(std::function<void()> release, std::function<void()> bind, std::function<void()> unbind);
+    // Direct path, optional, before start_submission: present_framebuffer then only hands the finished
+    // XFB texture over, and this thread draws the window and calls the swap function, so a swap that
+    // blocks holds up no GL work until the next presentation. bind() makes a context current there
+    // that shares objects with the renderer's and owns the window; the submission thread needs no
+    // window. stop_submission() also ends this thread. present() is not available.
+    void start_presentation(std::function<void()> bind, std::function<void()> unbind);
     void stop_submission();
     // Direct path, for a host that already runs GL on its own thread (another renderer's
     // worker, for example). Call on that thread with the context current: post must queue

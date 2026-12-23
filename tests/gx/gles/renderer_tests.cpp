@@ -71,7 +71,7 @@ extern unsigned scissored_clears;
 extern GLenum depth_func;
 extern GLboolean depth_mask, depth_test;
 extern unsigned texture_copies;
-extern std::vector<GLsync> fences, waited_fences;
+extern std::vector<GLsync> fences, waited_fences, server_waited_fences;
 extern std::vector<GLuint> blit_targets, array_targets;
 extern unsigned draws_at_blit;
 extern unsigned clears_at_blit;
@@ -2448,6 +2448,65 @@ void direct_submission_thread() {
     check(s.draws == 4 && s.submissions >= 2 && fake::draws > before, "recorded draws are submitted in order");
     check(s.resident_copies == 1, "resident copies are created on the submission thread");
 }
+// The fake context is shared, so GL calls of the two threads must not overlap here: the test holds the
+// swap while the submission thread works.
+void presentation_thread() {
+    GlesLimits limits; limits.direct.shading = DirectShading::fast;
+    GlesRenderer renderer(limits); Fixture f; const auto command = f.command();
+    std::mutex mutex; std::condition_variable changed;
+    unsigned entered = 0, allowed = 0;
+    std::thread::id gl_thread, swap_thread;
+    renderer.set_swap([&] {
+        std::unique_lock<std::mutex> lock(mutex);
+        swap_thread = std::this_thread::get_id();
+        ++entered; changed.notify_all();
+        changed.wait(lock, [&] { return allowed >= entered; });
+    });
+    const auto swapping = [&](unsigned count) {
+        std::unique_lock<std::mutex> lock(mutex);
+        return changed.wait_for(lock, std::chrono::seconds(10), [&] { return entered >= count; });
+    };
+    const auto allow = [&](unsigned count) { std::lock_guard<std::mutex> lock(mutex); allowed = count; changed.notify_all(); };
+    // A failed check must not leave the threads running into the renderer's destructor.
+    struct Stop {
+        decltype(allow)& all; GlesRenderer& renderer;
+        ~Stop() { all(~0u); try { renderer.stop_submission(); } catch (...) {} }
+    } stop{allow, renderer};
+    bool bound = false, unbound = false;
+    renderer.start_presentation([&] { bound = true; }, [&] { unbound = true; });
+    rejects([&] { renderer.start_presentation([] {}, [] {}); }, "a second presentation thread is refused");
+    renderer.start_submission([] {}, [&] { gl_thread = std::this_thread::get_id(); }, [] {});
+    rejects([&] { renderer.present(640, 480); }, "the EFB is not presented beside a presentation thread");
+    DisplayCopy copy; copy.width = 16; copy.height = 16; copy.stride = 64;
+    copy.filter = {{0, 64, 0}}; copy.clamp_top = true; copy.clamp_bottom = true;
+    alignas(32) std::array<std::uint8_t, 1024> first{}, second{};
+    const FramebufferView shown{{first.data(), first.size()}, 16, 16, 64};
+    renderer.draw_direct(f.decoder.state(), command, f.memory);
+    renderer.copy_display(copy, first.data(), first.size());
+    fake::server_waited_fences.clear();
+    renderer.present_framebuffer(shown, 640, 480);
+    check(swapping(1), "the presentation thread swaps");
+    check(fake::array_framebuffer == 0 && fake::server_waited_fences.size() == 1, "it draws the window once the XFB is written");
+    renderer.draw_direct(f.decoder.state(), command, f.memory);
+    renderer.copy_display(copy, second.data(), second.size());
+    renderer.peek_depth(10, 10);
+    check(entered == 1, "GL work goes on while the swap blocks");
+    const auto copies = renderer.stats().display_copies;
+    const auto waits = fake::server_waited_fences.size();
+    renderer.copy_display(copy, first.data(), first.size());
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    check(fake::server_waited_fences.size() == waits, "a copy into the shown XFB waits for the swap");
+    allow(1);
+    renderer.peek_depth(10, 10);
+    check(renderer.stats().display_copies == copies + 1 && fake::server_waited_fences.size() == waits + 1,
+          "then for the GPU to have read it");
+    allow(2);
+    renderer.present_framebuffer(shown, 640, 480);
+    renderer.stop_submission();
+    check(entered == 2 && renderer.stats().presentations == 2, "stopping swaps the frame handed over");
+    check(bound && unbound && swap_thread != gl_thread && swap_thread != std::this_thread::get_id(),
+          "presentation runs on a thread of its own");
+}
 // Presentation waits for the frame frames_in_flight presentations back; sync points still read
 // after every queued operation.
 void frames_in_flight() {
@@ -3423,7 +3482,7 @@ int main() {
         direct_clip_culling();
         direct_guard_band_discard();
         direct_indexed_clip_culling();
-        direct_submission_thread(); direct_texture_copy_readback();
+        direct_submission_thread(); presentation_thread(); direct_texture_copy_readback();
         host_thread_submission(); queued_task_limit();
         host_bloom();
         fill_by_alpha();

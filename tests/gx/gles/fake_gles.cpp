@@ -125,6 +125,8 @@ std::vector<GLuint> written_targets() {
 }
 // Fences in creation order, and the fences glClientWaitSync waited for.
 std::vector<GLsync> fences, waited_fences;
+// Fences glWaitSync made the GPU wait for.
+std::vector<GLsync> server_waited_fences;
 GLenum depth_func = GL_LESS;
 std::array<GLboolean, 4> color_mask{{GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE}};
 // Draws that write only alpha: count, and at the last one the depth function, depth mask,
@@ -183,6 +185,7 @@ void* glMapBufferRange(GLenum, GLintptr offset, GLsizeiptr length, GLbitfield) {
 }
 GLboolean glUnmapBuffer(GLenum) { return GL_TRUE; }
 void glFlush() {}
+void glWaitSync(GLsync sync, GLbitfield, GLuint64) { fake::server_waited_fences.push_back(sync); }
 void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size) {
     ++fake::uniform_ranges;
     fake::uniform_bindings[index] = {offset, size};

@@ -19,6 +19,9 @@ Build with `STARLET_GLES=ON` and the target's GLES 3.1 headers and library.
   owner keeps recording. It also runs EFB clears, copies, display copies and presentation.
   `stop_submission()` submits pending draws and joins; the owner rebinds the context afterwards.
   `Target::execute` decides where segments run: inline, or on this thread.
+- Presentation thread (`start_presentation(bind, unbind)`, optional, before `start_submission`): draws the
+  window and calls the swap function, in a second context that shares objects with the renderer's and owns the
+  window. The submission thread then runs without a window. See "Presentation thread".
 - Without a submission thread, GL work runs inline on the calling thread.
 
 ### Host GL thread
@@ -48,6 +51,19 @@ materialized copies still wait for all work before them.
 On the direct path, a retrace whose XFB, extent and black state match the previous presentation, with no display
 copy into that XFB since, presents nothing and the caller does not swap: the earlier image stays, so logic-only
 frames cost no presentation pass.
+
+### Presentation thread
+
+A swap can block until the GPU has finished the frame. On the submission thread that wait holds up the next
+frame's GL work. With `start_presentation`, `present_framebuffer` hands the XFB texture and a fence to the
+presentation thread instead:
+
+- One frame is in presentation at a time; the next hand-over waits until it is swapped. A frame reaches the
+  screen at most one frame later than without the thread.
+- The presentation thread waits on the fence before it samples the texture. The submission thread waits for the
+  swap and a second fence before it writes or deletes a texture that was last shown.
+- `present()` is refused and `set_frames_in_flight` has no effect: the thread waits for the previous frame's fence.
+- A failure there latches the renderer at the next hand-over.
 
 ## Failure latching
 
