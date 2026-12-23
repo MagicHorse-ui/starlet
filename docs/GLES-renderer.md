@@ -523,6 +523,9 @@ every consumed array span is unchanged.
 - With fast shading, the words of each linked program are appended to `programs.list` in that directory
   (`ProgramList`). `direct_program_state` rebuilds a State whose words match, so lists stay valid across
   shader-generator changes and devices.
+- Many words give the same program: NSMBW's 1,964 listed entries were 269. `starlet-program-list OUT LIST...`
+  (`cmake --build <build> --target starlet-program-list`) merges recorded lists into one for a port to ship, with an
+  entry per distinct program. Keep the recorded lists: a later shader generator may tell apart what this one does not.
 - The renderer's own programs (EFB copies, strip copies and tiles, clears, palettes) are cached in `internal/` below
   it. Those whose source depends on the copy's format or filter are in `programs.list` too, as `c09b5e7f`, a kind and
   its parameters, so the next run builds them before the game needs them. Compute programs are not cached.

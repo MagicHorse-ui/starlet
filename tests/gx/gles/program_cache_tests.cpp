@@ -252,6 +252,26 @@ void records_program_lists(const std::string& directory) {
           "a cut line stays separate from later records");
     check(starlet::gx::read_program_list(directory + "/missing.list").empty(), "missing list reads empty");
 }
+
+void plans_listed_programs(const std::string&) {
+    using namespace starlet::gx;
+    const State state;
+    VertexLayout layout;
+    layout.texcoords[0].mode = AttributeMode::direct;
+    std::vector<std::uint32_t> words;
+    direct_program_words(state, layout, FramebufferFetch::arm, DirectShading::fast, words);
+    for (const auto fetch : {FramebufferFetch::none, FramebufferFetch::ext}) {
+        const auto drawn = plan_direct_program(state, layout, fetch, DirectShading::fast);
+        const auto listed = plan_listed_program(words, fetch);
+        check(drawn && listed && listed->vertex == drawn.program->vertex && listed->fragment == drawn.program->fragment,
+              "a listed program is planned for the device's own framebuffer fetch");
+    }
+    const auto plain = plan_listed_program(words, FramebufferFetch::arm);
+    words.push_back(batched_program_word);
+    const auto batched = plan_listed_program(words, FramebufferFetch::arm);
+    check(plain && !plain->batched && batched && batched->batched, "a batched variant is planned as one");
+    check(!plan_listed_program({}, FramebufferFetch::arm) && !plan_listed_program({1, 2}, FramebufferFetch::arm), "unknown words are refused");
+}
 } // namespace
 
 int main() {
@@ -260,7 +280,7 @@ int main() {
         for (auto test : {stores_and_loads, keeps_binaries_in_memory, rejects_corrupt_read_ahead, refused_binary_is_forgotten,
                           bounds_kept_memory, rejects_driver_refusal, rejects_corruption, keys_on_driver_identity,
                           removes_stale_temporaries, disabled_without_support, trims_oldest_entries,
-                          records_program_lists}) {
+                          records_program_lists, plans_listed_programs}) {
             clear(directory);
             test(directory);
         }

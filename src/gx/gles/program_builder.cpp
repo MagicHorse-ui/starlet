@@ -261,37 +261,19 @@ void GlesProgramBuilder::plan() {
                 const auto internal = internal_.cache && internal_.cache->enabled() ? internal_.sources(words) : std::nullopt;
                 if (!internal) ++rejected_;
                 else if (!internal_.cache->contains(internal->vertex, internal->fragment))
-                    todo_.push_back({std::move(words), false, false, true});
+                    todo_.push_back({std::move(words), true});
                 continue;
             }
-            // A batched variant with options ends with them after the batched word.
-            std::uint32_t options = 0;
-            if (words.size() == 103 && words[101] == batched_program_word && words[102] && !(words[102] & ~batched_options_mask)) {
-                options = words.back();
-                words.pop_back();
-            }
-            const bool batched = words.size() == 102 && words.back() == batched_program_word;
-            const bool instanced = words.size() == 102 && words.back() == instanced_program_word;
-            if (batched || instanced) words.pop_back();
-            // The device's own fetch mode keys the programs its draws will ask for.
-            words[0] = (words[0] & ~0xf0000u) | (static_cast<std::uint32_t>(fetch_) << 16);
             try {
-                State state;
-                VertexLayout layout;
-                std::uint8_t latched = 0;
-                DirectProgramResult planned;
-                // Batched variants plan without the latch, as the renderer plans them.
-                if (!direct_program_state(words, state, layout, &latched) ||
-                    !(planned = plan_direct_program(state, layout, fetch_, DirectShading::fast, batched, batched ? 0 : latched,
-                                                    instanced, options))) {
+                const auto p = plan_listed_program(words, fetch_);
+                if (!p) {
                     ++rejected_;
                     continue;
                 }
-                const auto& p = *planned.program;
-                const auto key = cache_.key(p.vertex, p.fragment);
+                const auto key = cache_.key(p->vertex, p->fragment);
                 if (!sources.insert(key).second) continue;
                 if (cache_.contains(key)) queue_read(key);
-                else todo_.push_back({std::move(words), batched, instanced, false, options});
+                else todo_.push_back({std::move(words)});
             } catch (const std::exception&) {
                 ++rejected_;
             }
@@ -333,14 +315,7 @@ void GlesProgramBuilder::work(unsigned index) {
         if (todo_[at].internal) {
             if (const auto p = internal_.sources(todo_[at].words)) build(*internal_.cache, p->vertex, p->fragment, internal_built_);
         } else try {
-            State state;
-            VertexLayout layout;
-            std::uint8_t latched = 0;
-            DirectProgramResult planned;
-            if (direct_program_state(todo_[at].words, state, layout, &latched) &&
-                (planned = plan_direct_program(state, layout, fetch_, DirectShading::fast, todo_[at].batched,
-                                               todo_[at].batched ? 0 : latched, todo_[at].instanced, todo_[at].options)))
-                build(cache_, planned.program->vertex, planned.program->fragment, built_);
+            if (const auto p = plan_listed_program(todo_[at].words, fetch_)) build(cache_, p->vertex, p->fragment, built_);
         } catch (const std::exception&) {
             ++failed_;
         }

@@ -40,6 +40,27 @@ std::vector<std::vector<std::uint32_t>> read_program_list(const std::string& pat
     return lists;
 }
 
+std::shared_ptr<const DirectProgram> plan_listed_program(std::vector<std::uint32_t> words, FramebufferFetch fetch) {
+    if (words.empty()) return nullptr;
+    // A batched variant with options ends with them after the batched word.
+    std::uint32_t options = 0;
+    if (words.size() == 103 && words[101] == batched_program_word && words[102] && !(words[102] & ~batched_options_mask)) {
+        options = words.back();
+        words.pop_back();
+    }
+    const bool batched = words.size() == 102 && words.back() == batched_program_word;
+    const bool instanced = words.size() == 102 && words.back() == instanced_program_word;
+    if (batched || instanced) words.pop_back();
+    words[0] = (words[0] & ~0xf0000u) | (static_cast<std::uint32_t>(fetch) << 16);
+    State state;
+    VertexLayout layout;
+    std::uint8_t latched = 0;
+    if (!direct_program_state(words, state, layout, &latched)) return nullptr;
+    // Batched variants plan without the latch, as the renderer plans them.
+    auto planned = plan_direct_program(state, layout, fetch, DirectShading::fast, batched, batched ? 0 : latched, instanced, options);
+    return planned ? std::move(planned.program) : nullptr;
+}
+
 ProgramList::ProgramList(std::string path) : path_(std::move(path)) {
     for (const auto& words : read_program_list(path_)) known_.insert(key(words));
 }

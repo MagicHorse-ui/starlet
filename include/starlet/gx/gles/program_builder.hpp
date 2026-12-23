@@ -105,7 +105,7 @@ public:
 
 private:
     struct Context;
-    struct Entry { std::vector<std::uint32_t> words; bool batched = false, instanced = false, internal = false; std::uint32_t options = 0; };
+    struct Entry { std::vector<std::uint32_t> words; bool internal = false; };
     void work(unsigned index);
     void plan();
     void read_ahead();
