@@ -43,7 +43,10 @@ IndirectCapture capture_indirect(const State& state, const TevPipeline& tev) {
     for (unsigned i = 0; i < count; ++i) {
         const auto order = state.bp(0x27) >> (i * 6);
         const auto scale = state.bp(0x25 + i / 2) >> ((i & 1) * 8);
-        result->lookups[i] = {std::uint8_t(order & 7), std::uint8_t((order >> 3) & 7),
+        // A coordinate no texgen makes reads coordinate 0, following Dolphin; hardware unverified.
+        // Mario's portrait in Luigi's Mansion relies on it.
+        const auto coordinate = (order >> 3) & 7;
+        result->lookups[i] = {std::uint8_t(order & 7), std::uint8_t(coordinate < state.xf(0x103f) ? coordinate : 0),
                               std::uint8_t(scale & 15), std::uint8_t((scale >> 4) & 15)};
     }
     for (unsigned m = 0; m < 3; ++m) {

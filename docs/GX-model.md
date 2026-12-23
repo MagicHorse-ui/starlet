@@ -125,6 +125,7 @@ GX's setup unit draws lines and points as screen-aligned quads. `gx_line_point` 
 - Wrap modes apply to the stage's regular S17.7 coordinate before the offset: modulo 256, 128, 64, 32 or 16 texels, or zero (GX_ITW_0; the depth-of-field blur uses it to look up a ramp by depth alone).
 - Matrix-off stages without wrapping, feedback or bump alpha stay direct lookups whatever their unused selector, format, bias and LOD bits. Matrix-off stages that wrap take the S17.7 path with a zero offset.
 - A stage selecting an indirect stage beyond the enabled count is undefined on the console; it adds no offset and keeps its wraps.
+- An indirect lookup of a coordinate no texgen makes reads coordinate 0, as Dolphin does; Mario's portrait in Luigi's Mansion relies on it.
 - One map may serve regular and indirect lookups in the same draw. Feedback, dynamic matrices and bump-alpha modes fail with an error.
 
 ## Texture sampling and formats

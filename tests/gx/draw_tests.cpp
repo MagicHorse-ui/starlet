@@ -320,7 +320,11 @@ void indirect_lookup_and_offsets() {
     check(shared && packet(shared).texture_mask==8 &&
           pipeline(plan_gles_draw(packet(shared))).fragment.find("indirectSample0=gxQuantize(texture(uGxTexture3")!=std::string::npos,
           "one map serves indirect and regular lookups and is captured once");
-    f.bp(0x27,1 | (7u<<3)); check(!f.capture(),"missing indirect coordinate rejected before source lookup");
+    f.bp(0x27,1); const auto first=f.capture(); const auto first_plan=plan_gles_draw(packet(first));
+    f.bp(0x27,1 | (7u<<3)); const auto absent=f.capture(); const auto absent_plan=plan_gles_draw(packet(absent));
+    check(packet(absent).indirect->lookups[0].coordinate==0 && pipeline(absent_plan).fragment==pipeline(first_plan).fragment &&
+          pipeline(absent_plan).indirect_scale==pipeline(first_plan).indirect_scale,
+          "an indirect coordinate no texgen makes reads coordinate 0");
     // A stage reading a disabled lookup gets no offset (undefined on the console); its wraps still apply.
     f.bp(0x27,1); f.bp(0,0x12); const auto disabled=f.capture();
     check(disabled && packet(disabled).indirect->lookup_mask==0 && packet(disabled).indirect->stages[0].matrix==0,
@@ -528,7 +532,8 @@ void direct_parity_cases() {
     { Fixture f; f.bp(0,0x10012); f.bp(0x10,0x270); f.bp(0x27,1);
       f.bp(6,0xc00200); f.bp(7,0xd00000); f.bp(8,0);
       f.bp(0x81,0); f.bp(0x85,0); f.bp(0x89,0x100c07); f.bp(0x95,0x8000>>5);
-      direct_parity(f, FramebufferFetch::none, "direct indirect"); }
+      direct_parity(f, FramebufferFetch::none, "direct indirect");
+      f.bp(0x27,1 | (7u<<3)); direct_parity(f, FramebufferFetch::none, "direct indirect without its coordinate"); }
     { Fixture f; f.bp(0,0x10012); f.bp(0x10,0x270); f.bp(0x27,3 | (1u<<3));
       f.bp(6,0xc00200); f.bp(7,0xd00000); f.bp(8,0);
       direct_parity(f, FramebufferFetch::none, "direct indirect sharing the regular map"); }
