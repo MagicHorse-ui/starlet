@@ -518,14 +518,18 @@ struct GlesRenderer::Impl {
     void settle_strip_clears() {
         if (strip_clears.empty()) return;
         glBindFramebuffer(GL_FRAMEBUFFER, strip_framebuffer);
-        glEnable(GL_SCISSOR_TEST); glDisable(GL_DITHER); glDisable(GL_RASTERIZER_DISCARD);
+        fullscreen_state();
+        glEnable(GL_SCISSOR_TEST); glDisable(GL_DITHER);
         for (const auto& c : strip_clears) {
             const auto v = divide_rect(c.strip_rectangle, divisor);
             glScissor(v.x, v.y, v.width, v.height);
             glColorMask(c.color_write, c.color_write, c.color_write, c.alpha_write); glDepthMask(c.depth_write);
             const auto& t = c.tile[0];
             glClearColor(t[0] / 255.0f, t[1] / 255.0f, t[2] / 255.0f, t[3] / 255.0f); glClearDepthf(c.depth / 16777215.0f);
-            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            if (!masks_channels(c, c.alpha_write)) { glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT); continue; }
+            if (c.depth_write) glClear(GL_DEPTH_BUFFER_BIT);
+            glViewport(0, 0, efb_width / divisor, efb_strip_height / divisor);
+            draw_clear(c.tile);
         }
         strip_clears.clear();
         gl_check("EFB strip clear");
@@ -1385,6 +1389,9 @@ void main(){
     void read_depth(int x, int y, int width, int height, std::uint8_t* pixels, int snapshot);
     void clear_efb_gl(const EfbClear&);
     void clear_efb_now(const EfbClear&, bool waited);
+    void draw_clear(const std::array<std::array<std::uint8_t, 4>, 16>& tile);
+    // Whether a clear writes some channels and must keep others. RGB8 clears to the opaque alpha the EFB has.
+    static bool masks_channels(const EfbClear& c, bool alpha_write) { return c.color_write ? c.rgba6 && !alpha_write : alpha_write; }
     void attach_color() {
         glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
@@ -2598,6 +2605,21 @@ void GlesRenderer::Impl::clear_efb_gl(const EfbClear& operation) {
     if (s.width && s.height) settle_strip();
     clear_efb_now(operation, false);
 }
+// Fills the scissored part of the bound framebuffer. For patterned clears, and for those of colour
+// or alpha alone: Mali's r20p0 driver lets glClear reach the channels the colour mask leaves out.
+void GlesRenderer::Impl::draw_clear(const std::array<std::array<std::uint8_t, 4>, 16>& tile) {
+    if (!clear_program) {
+        GlesDrawPipeline p;
+        p.vertex = "#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
+        p.fragment = "#version 310 es\nprecision highp float;precision highp int;\nuniform ivec4 uClear[16];layout(location=0) out vec4 color;\nvoid main(){ivec2 p=ivec2(gl_FragCoord.xy);int i=((GX_EFB_TOP-p.y)&3)*4+(p.x&3);color=vec4(uClear[i])/255.0;}";
+        clear_program = link_efb_program(p, false);
+        for (unsigned i = 0; i < 16; ++i)
+            clear_colors[i] = glGetUniformLocation(clear_program, ("uClear[" + std::to_string(i) + "]").c_str());
+    }
+    glBindVertexArray(vao); glUseProgram(clear_program);
+    for (unsigned i = 0; i < 16; ++i) glUniform4i(clear_colors[i], tile[i][0], tile[i][1], tile[i][2], tile[i][3]);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
 // waited: a clear without a format change, run late; formats set since then stay.
 void GlesRenderer::Impl::clear_efb_now(const EfbClear& operation, bool waited) {
     auto& g = *this;
@@ -2616,12 +2638,13 @@ void GlesRenderer::Impl::clear_efb_now(const EfbClear& operation, bool waited) {
         glDisable(GL_STENCIL_TEST); glDisable(GL_CULL_FACE); glDisable(GL_RASTERIZER_DISCARD);
         glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE); glDisable(GL_SAMPLE_COVERAGE);
         glClearDepthf(operation.depth/16777215.0f);
-        glColorMask(operation.color_write,operation.color_write,operation.color_write,operation.alpha_write || (format_change && !operation.rgba6));
+        const bool alpha_write = operation.alpha_write || (format_change && !operation.rgba6);
+        glColorMask(operation.color_write,operation.color_write,operation.color_write,alpha_write);
         const bool constant = std::all_of(operation.tile.begin(),operation.tile.end(),
             [&](const auto& c){return c==operation.tile[0];});
         const auto& s = operation.strip_rectangle;
         if (s.width && s.height && !constant) throw std::runtime_error("patterned EFB clears below the frame are not implemented");
-        if (constant) {
+        if (constant && !masks_channels(operation, alpha_write)) {
             const auto& c=operation.tile[0];glClearColor(c[0]/255.0f,c[1]/255.0f,c[2]/255.0f,c[3]/255.0f);
             glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
             if (s.width && s.height) {
@@ -2630,20 +2653,14 @@ void GlesRenderer::Impl::clear_efb_now(const EfbClear& operation, bool waited) {
             }
             gl_check("MainLoop constant EFB clear");if (!waited) g.rgba6=operation.rgba6;return;
         }
-        if (!g.clear_program) {
-            GlesDrawPipeline p;
-            p.vertex = "#version 310 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
-            p.fragment = "#version 310 es\nprecision highp float;precision highp int;\nuniform ivec4 uClear[16];layout(location=0) out vec4 color;\nvoid main(){ivec2 p=ivec2(gl_FragCoord.xy);int i=((GX_EFB_TOP-p.y)&3)*4+(p.x&3);color=vec4(uClear[i])/255.0;}";
-            g.clear_program = g.link_efb_program(p, false);
-            for (unsigned i=0;i<16;++i)
-                g.clear_colors[i] = glGetUniformLocation(g.clear_program,("uClear["+std::to_string(i)+"]").c_str());
-        }
         if(operation.depth_write) glClear(GL_DEPTH_BUFFER_BIT);
-        glBindVertexArray(g.vao); glUseProgram(g.clear_program);
-        for (unsigned i=0;i<16;++i) {
-            const auto& c = operation.tile[i]; glUniform4i(g.clear_colors[i],c[0],c[1],c[2],c[3]);
+        g.draw_clear(operation.tile);
+        if (s.width && s.height) {
+            glBindFramebuffer(GL_FRAMEBUFFER,g.strip_framebuffer); glEnable(GL_SCISSOR_TEST); scissor(s);
+            if(operation.depth_write) glClear(GL_DEPTH_BUFFER_BIT);
+            g.draw_clear(operation.tile); glBindFramebuffer(GL_FRAMEBUFFER,g.framebuffer);
         }
-        glDrawArrays(GL_TRIANGLES,0,3); gl_check("MainLoop EFB clear"); g.rgba6=operation.rgba6;
+        gl_check("MainLoop EFB clear"); if (!waited) g.rgba6=operation.rgba6;
     } catch (...) { g.failed = true; throw; }
 }
 void GlesRenderer::draw_direct(const State& state, const Draw& command, MemoryReader& memory, TextureCmprModel cmpr) {

@@ -399,6 +399,26 @@ void clear_boundary() {
     rejects([&]{renderer.clear_efb(clear);renderer.present(640,480);},"clear propagates driver failure");
     rejects([&]{renderer.present(640,480);},"failed clear poisons renderer");
 }
+// A clear of alpha or colour alone is drawn: Mali's glClear reaches the masked channels too.
+void masked_clears() {
+    GlesRenderer renderer; EfbClear clear; clear.rectangle={0,0,640,456}; clear.rgba6=true;
+    clear.color_write=true; clear.alpha_write=true; clear.depth_write=false; renderer.clear_efb(clear); renderer.present(640,480);
+    // The clears and draws of a present, with a clear waiting or without.
+    const auto present=[&](const EfbClear* waiting) {
+        const auto clears=fake::clears, draws=fake::draws;
+        if (waiting) renderer.clear_efb(*waiting);
+        renderer.present(640,480);
+        return std::pair<unsigned, unsigned>{fake::clears-clears, fake::draws-draws};
+    };
+    const auto idle=present(nullptr);
+    const std::pair<unsigned, unsigned> drawn{idle.first, idle.second+1}, cleared{idle.first+1, idle.second};
+    clear.rectangle={0,52,640,352};
+    check(present(&clear)==cleared,"a clear of every channel uses glClear");
+    clear.color_write=false; check(present(&clear)==drawn,"an alpha clear is drawn");
+    clear.color_write=true; clear.alpha_write=false; check(present(&clear)==drawn,"so is a colour clear that keeps alpha");
+    clear.rgba6=false; clear.rectangle={0,0,640,456}; renderer.clear_efb(clear); renderer.present(640,480);
+    check(present(&clear)==cleared,"an RGB8 clear uses glClear: its alpha stays opaque");
+}
 // A constant clear starts the pass that next uses its attachments, so it never costs a pass of its own:
 // the EFB's waits across an offscreen pass, and the pair's, still waiting when the pass ends, is dropped.
 void waiting_clears() {
@@ -3363,7 +3383,7 @@ int main() {
         inherited_transfer_state();
         fence_failure_and_thread_owner();
         validation_precedes_mutation();
-        warm_shader_validation(); rgb8_replacement_boundary(); clear_boundary(); waiting_clears(); efb_layout_boundary();
+        warm_shader_validation(); rgb8_replacement_boundary(); clear_boundary(); masked_clears(); waiting_clears(); efb_layout_boundary();
         display_copy_boundary(); repeated_presentation();
         large_texture_working_set(); direct_draw_path(); live_depth_peeks_share_a_readback(); strip_row_peeks(); split_clear_waits_per_target(); asynchronous_depth_readback();
         rejected_program_skips_draws();
