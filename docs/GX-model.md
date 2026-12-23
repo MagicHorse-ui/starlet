@@ -244,7 +244,7 @@ A change preserves the 24 physical color bits while reinterpreting three 8-bit o
 
 `plan_texture_copy` turns the BP texture-copy registers into a `TextureCopy`. `TextureCopyBackend` writes canonical tiled texture bytes into a 32-byte-aligned span the port validated, or keeps the copy GPU-resident under the span's token.
 
-- Admitted: RGB8/RGBA6 EFB color or high-byte D24 depth, non-AA, progressive; unity size or 2x2 box reduction. Color outputs: RGB565, RGB5A3, RGBA8, A8, R8/G8/B8, R4 and video-range I4/I8 luminance. Other depth formats fail.
+- Admitted: RGB8/RGBA6 EFB color or high-byte D24 depth, non-AA, progressive; unity size or 2x2 box reduction. Color outputs: RGB565, RGB5A3, RGBA8, A8, R8/G8/B8, R4 and video-range I4/I8/IA4/IA8 luminance. Other depth formats fail.
 - The SDK selects the Z24 pixel format just for a depth copy, so a port decoding the GX stream may plan depth copies while PE control holds Z24; color copies under Z24 are refused.
 - The copy uses its configured rectangle and tile-row stride, independently of the raster scissor. Source rectangles and clear masks keep their original EFB dimensions; only destination storage uses reduced dimensions.
 - A rectangle reaching past the frame's right or bottom edge (or past the strip rows below it) is cut to them, as Dolphin does, and the destination keeps only the rows the cut rectangle covers. Pikmin 2's split-screen shadows (ShadowCylinder2 passes its bottom-right corner as the size) rely on it. What hardware reads past the EFB is unverified.
@@ -260,14 +260,14 @@ The GLES backend reads only the source rectangle, then encodes canonical tiled b
 | --- | --- | --- |
 | 4x4, two bytes per texel | RGB565, RGB5A3 (copy formats 3, 11, 12 and two-channel RA8/RG8/GB8) | 32 |
 | 4x4 | RGBA8: AR plane then GB plane | 64 |
-| 8x4, one byte per texel | A8, I8, R8, G8, B8 (copy formats 1, 7..10) | 32 |
+| 8x4, one byte per texel | A8, I8, IA4, R8, G8, B8 (copy formats 1, 2, 7..10) | 32 |
 
 - Two-channel formats store their first byte then their second: RA8 alpha then red, RG8 green then red, GB8 blue then green; they sample as IA8.
-- A8 stores the expanded EFB alpha. I8 uses the display-copy luminance formula. RGB8 copies use opaque alpha.
+- A8 stores the expanded EFB alpha. Intensity copies use the display-copy luminance formula. IA4 stores alpha in the high nibble and intensity in the low one. RGB8 copies use opaque alpha.
 - RGB5A3 writes opaque RGB5 when the truncated three-bit alpha is 7, otherwise A3RGB4. Cross-checked against Dolphin's software encoder; no code imported.
 - Depth copies split D24 into high, middle and low bytes, take them as red, green and blue with opaque alpha, and encode like color: Z8 (format 1 or R8) stores the high byte, G8 and B8 the middle and low bytes, Z24X8 all three, and GX_TF_Z16, which the SDK copies as RG8, the middle byte then the high byte (so sampling it as IA8 gives the high byte as intensity). RGB565, RGB5A3 and A8 depth copies are rejected.
 - Half-size copies average each 2x2 source block with integer truncation before packing. Tile-row padding and unused texels in partial edge tiles are untouched.
-- Temporary CPU storage is bounded by one 640x456 RGBA8 rectangle (1,167,360 bytes). Host tests cover 132 format, depth, reduction and RGBA6 cases.
+- Temporary CPU storage is bounded by one 640x456 RGBA8 rectangle (1,167,360 bytes). Host tests cover 156 format, depth, reduction and RGBA6 cases.
 - With the direct renderer, copies stay GPU-resident. `decode_texture_copy` defines the texels the copy's sample format (I8, IA8, RGB565, RGB5A3 or RGBA8) decodes, and `store_texture_copy` writes exactly the encoder's bytes when a copy must be materialized. An I8 lookup taller than its copy can sample the copy over the memory rows after it (`decode_texture_copy_tail`), when the sampled format is I8 and every channel carries the one intensity (copy formats I8, R8, G8, B8).
 
 Sources: pinned Petari `GXFrameBuf.c` and `GXTexture.c`, the GX manual's texture-copy and texture-format sections, and independent format arithmetic. Mali validation checks 72 RGB8/RGBA6 color, depth, channel, reduced-size and partial-tile cases, including padding, cropping, masked clears, format transitions and preservation of the source EFB.

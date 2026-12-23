@@ -97,14 +97,14 @@ void copy_tail() {
 void formats() {
     std::mt19937 random(7);
     unsigned cases = 0;
-    for (unsigned format : {0u, 1u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u}) for (unsigned variant = 0; variant < 3; ++variant)
+    for (unsigned format : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u}) for (unsigned variant = 0; variant < 3; ++variant)
     for (bool half : {false, true}) for (bool rgba6 : {false, true}) {
         const bool depth_format = format == 1 || format == 3 || format == 6 || (format >= 8 && format <= 12);
         TextureCopy p;
         p.format = format; p.half_scale = half; p.rgba6 = rgba6;
-        p.luminance = format <= 1 && variant != 2; p.depth = depth_format && variant == 2;
+        p.luminance = format <= 3 && variant != 2; p.depth = depth_format && variant == 2;
         p.x = 8; p.y = 4; p.width = 24 + 8 * variant; p.height = 12 + 4 * variant;
-        const auto tile_bytes = format == 6 ? 64u : 32u, tile_width = format <= 1 || (format >= 7 && format <= 10) ? 8u : 4u;
+        const auto tile_bytes = format == 6 ? 64u : 32u, tile_width = format <= 2 || (format >= 7 && format <= 10) ? 8u : 4u;
         p.stride = ((p.destination_width() + tile_width - 1) / tile_width) * tile_bytes + 32 * variant;
         std::vector<std::uint8_t> rgba(std::size_t(p.width) * p.height * 4);
         for (auto& v : rgba) v = static_cast<std::uint8_t>(random());
@@ -127,7 +127,7 @@ void formats() {
             require(sample(p, {encoded, encoded + capacity}) == decoded, name + ": decoded texels differ from texture sampling");
         ++cases;
     }
-    require(cases == 144, "case count");
+    require(cases == 156, "case count");
 }
 // Twilight Princess's half-size depth copy for depth of field and heat haze: GX_TF_Z16 from an RGBA6 EFB.
 void z16_plan() {
@@ -151,6 +151,26 @@ void z16_plan() {
     r.depth = false; r.command = 0x52010260u; refused = false;
     try { plan_texture_copy(decoder.state(), r, false); } catch (const std::exception&) { refused = true; }
     require(refused, "color copy under Z24 is refused");
+}
+// Luigi's Mansion copies the shower curtain's shadow in the upstairs bathroom as IA4 intensity.
+void intensity_plans() {
+    Memory memory; Sink sink; Decoder decoder(memory, sink);
+    TextureCopyRegisters r{};
+    r.source = 0x49000000u; r.size = 0x4a000000u | (3u << 10) | 7u; r.stride = 0x4d000002u;
+    const std::vector<std::uint8_t> white(8 * 4 * 4, 255);
+    for (unsigned format : {2u, 3u}) {
+        r.command = 0x52018000u | (format << 4);
+        const auto p = plan_texture_copy(decoder.state(), r, false);
+        require(p.format == format && p.luminance && texture_copy_sample_format(p) == format, "intensity copy plan");
+        alignas(32) std::array<std::uint8_t, 64> encoded{};
+        encode_texture_copy(p, {white.data(), white.size()}, encoded.data(), encoded.size());
+        // Video-range white is 235; the RGB8 EFB's alpha is opaque.
+        require(encoded[0] == (format == 2 ? 0xfe : 0xff) && (format == 2 || encoded[1] == 235), "alpha comes first, then intensity");
+    }
+    r.command = 0x52018000u | (4u << 4);
+    bool refused = false;
+    try { plan_texture_copy(decoder.state(), r, false); } catch (const std::exception&) { refused = true; }
+    require(refused, "RGB565 has no intensity copy");
 }
 // Pikmin 2's ShadowCylinder2 passes its bottom-right corner as the size: in the lower
 // split-screen view that is 608x448 from row 224. The rectangle is cut to the EFB's last row
@@ -203,7 +223,7 @@ void z16_layout() {
 }
 
 int main() {
-    try { formats(); copy_tail(); z16_plan(); clipped_plan(); z16_layout(); }
+    try { formats(); copy_tail(); z16_plan(); intensity_plans(); clipped_plan(); z16_layout(); }
     catch (const std::exception& error) { std::cerr << "texture_copy_resident_tests: " << error.what() << '\n'; return 1; }
     std::cout << "resident texture-copy model matches encoder and sampler\n";
 }
